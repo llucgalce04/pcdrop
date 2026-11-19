@@ -12,3 +12,6 @@ ios/build/
 ios/Payload/
 *.ipa
 dist/
+
+# Built locally from pc/notifier.cs (pc/build-notifier.ps1)
+pc/notifier.exe

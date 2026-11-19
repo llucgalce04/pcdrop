@@ -145,6 +145,69 @@ function toast(data) {
   ps.on('close', (code) => { if (code !== 0) log('toast: error', code, err.trim()); });
 }
 
+// ---------- Overlay cards (notifier.exe, top-left, fade + blur away) ----------
+// One long-lived notifier gets a JSON line per card. If it isn't running, or it answers
+// "SKIP <id>" because a full-screen game/video is in front, we show a Windows toast instead.
+
+const NOTIFIER = path.join(ROOT, 'notifier.exe');
+const fallbacks = new Map();
+let notifier = null;
+let notifierStarts = 0;
+
+function startNotifier() {
+  if (cfg.overlay === false || !fs.existsSync(NOTIFIER)) return;
+  const child = spawn(NOTIFIER, [], { stdio: ['pipe', 'pipe', 'ignore'] });
+  notifier = child;
+  notifierStarts++;
+  const startedAt = Date.now();
+  let buffer = '';
+  child.stdout.on('data', (d) => {
+    buffer += d.toString('utf8');
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const m = /^SKIP (\S+)/.exec(buffer.slice(0, nl).trim());
+      buffer = buffer.slice(nl + 1);
+      if (m && fallbacks.has(m[1])) {
+        log('aviso: pantalla completa delante, uso notificación de Windows');
+        toast(fallbacks.get(m[1]));
+      }
+      if (m) fallbacks.delete(m[1]);
+    }
+  });
+  child.stdin.on('error', () => {});
+  child.on('error', (e) => log('notifier: error', e.message));
+  child.on('exit', (code) => {
+    if (notifier === child) notifier = null;
+    log('notifier: terminó', code);
+    if (Date.now() - startedAt > 60_000) notifierStarts = 0; // only give up on a crash loop
+    if (notifierStarts < 5) setTimeout(startNotifier, 2000);
+  });
+}
+
+function notify(card, fallbackToast) {
+  if (cfg.noToasts) return log('aviso (silenciado):', card.title, '|', card.subtitle);
+  if (!notifier || notifier.exitCode !== null) return toast(fallbackToast);
+  const id = crypto.randomBytes(4).toString('hex');
+  fallbacks.set(id, fallbackToast);
+  setTimeout(() => fallbacks.delete(id), 15_000);
+  try {
+    notifier.stdin.write(JSON.stringify({ id, ...card }) + '\n');
+  } catch {
+    fallbacks.delete(id);
+    toast(fallbackToast);
+  }
+}
+
+const PHOTO_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.heic', '.heif', '.webp', '.tif', '.tiff', '.dng']);
+const VIDEO_EXT = new Set(['.mov', '.mp4', '.m4v', '.avi', '.mkv', '.hevc', '.3gp']);
+
+function kindOf(file) {
+  const ext = path.extname(file).toLowerCase();
+  if (PHOTO_EXT.has(ext)) return 'photo';
+  if (VIDEO_EXT.has(ext)) return 'video';
+  return 'file';
+}
+
 function openUrl(url) {
   spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' }).unref();
 }
@@ -186,26 +249,40 @@ function flush(id) {
   batches.delete(id);
   clearTimeout(b.timer);
   const names = b.files.map((f) => path.basename(f));
+  const kinds = b.files.map(kindOf);
+  const firstPhoto = b.files.find((f) => kindOf(f) === 'photo');
   if (names.length === 1) {
     const f = encodeURIComponent(names[0]);
-    toast({
-      title: `Recibido desde ${b.from}`,
-      body: names[0],
-      launch: `pcdrop://open?f=${f}`,
-      actions: [
-        { label: 'Abrir', uri: `pcdrop://open?f=${f}` },
-        { label: 'Mostrar en carpeta', uri: `pcdrop://show?f=${f}` },
-      ],
-    });
+    const titles = { photo: 'Foto recibida', video: 'Vídeo recibido', file: 'Archivo recibido' };
+    notify(
+      { kind: kinds[0], title: titles[kinds[0]], subtitle: names[0], source: b.from, path: b.files[0], image: firstPhoto },
+      {
+        title: `Recibido desde ${b.from}`,
+        body: names[0],
+        launch: `pcdrop://open?f=${f}`,
+        actions: [
+          { label: 'Abrir', uri: `pcdrop://open?f=${f}` },
+          { label: 'Mostrar en carpeta', uri: `pcdrop://show?f=${f}` },
+        ],
+      },
+    );
   } else {
-    const rest = names.length - 2;
+    const n = names.length;
+    const rest = n - 2;
     const shown = names.slice(0, 2).join(', ');
-    toast({
-      title: `${names.length} archivos recibidos desde ${b.from}`,
-      body: rest > 0 ? `${shown} y ${rest} más` : shown,
-      launch: 'pcdrop://folder',
-      actions: [{ label: 'Abrir carpeta', uri: 'pcdrop://folder' }],
-    });
+    const list = rest > 0 ? `${shown} y ${rest} más` : shown;
+    let title = `${n} archivos recibidos`;
+    if (kinds.every((k) => k === 'photo')) title = `${n} fotos recibidas`;
+    else if (kinds.every((k) => k === 'video')) title = `${n} vídeos recibidos`;
+    notify(
+      { kind: 'files', title, subtitle: list, source: b.from, folder: SAVE_DIR, image: firstPhoto, count: n },
+      {
+        title: `${n} archivos recibidos desde ${b.from}`,
+        body: list,
+        launch: 'pcdrop://folder',
+        actions: [{ label: 'Abrir carpeta', uri: 'pcdrop://folder' }],
+      },
+    );
   }
 }
 
@@ -277,7 +354,10 @@ function handlePairDecide(body, res) {
     });
     saveConfig();
     log('emparejado', p.device, 'desde', p.ip);
-    toast({ title: `${p.device} emparejado`, body: 'Ya puede enviarte archivos a este PC.' });
+    notify(
+      { kind: 'device', title: `${p.device} emparejado`, subtitle: 'Ya puede enviarte archivos a este PC' },
+      { title: `${p.device} emparejado`, body: 'Ya puede enviarte archivos a este PC.' },
+    );
   } else {
     p.status = 'denied';
     log('emparejamiento rechazado', p.device, 'desde', p.ip);
@@ -353,7 +433,11 @@ function handleLink(body, res, who) {
   }
   openUrl(u.href);
   log('enlace de', who.name, u.href);
-  toast({ title: `Enlace abierto desde ${who.name}`, body: u.href, launch: u.href });
+  const shortUrl = (u.host + u.pathname + u.search).replace(/^www\./, '').replace(/\/$/, '');
+  notify(
+    { kind: 'link', title: 'Enlace abierto', subtitle: shortUrl, source: who.name, url: u.href },
+    { title: `Enlace abierto desde ${who.name}`, body: u.href, launch: u.href },
+  );
   sendJSON(res, 200, { ok: true });
 }
 
@@ -362,8 +446,12 @@ async function handleText(body, res, who) {
   if (!text) return sendJSON(res, 400, { error: 'Texto vacío' });
   await setClipboard(text);
   log('texto de', who.name, `${text.length} caracteres`);
-  const preview = text.length > 120 ? text.slice(0, 117) + '…' : text;
-  toast({ title: `Texto copiado desde ${who.name}`, body: preview });
+  const oneLine = text.replace(/\s+/g, ' ').trim();
+  const preview = oneLine.length > 120 ? oneLine.slice(0, 117) + '…' : oneLine;
+  notify(
+    { kind: 'text', title: 'Texto copiado', subtitle: preview, source: who.name },
+    { title: `Texto copiado desde ${who.name}`, body: preview },
+  );
   sendJSON(res, 200, { ok: true });
 }
 
@@ -418,6 +506,8 @@ process.on('uncaughtException', (e) => log('excepción', e.stack || e.message));
 for (const f of fs.readdirSync(SAVE_DIR)) {
   if (/^\.pcdrop-[0-9a-f]+\.part$/.test(f)) fs.rmSync(path.join(SAVE_DIR, f), { force: true });
 }
+
+startNotifier();
 
 server.listen(PORT, cfg.host || '0.0.0.0', () => {
   log(`PC Drop ${VERSION} escuchando en :${PORT} como "${NAME}" (${cfg.devices.length} iPhone emparejados), guardando en ${SAVE_DIR}`);

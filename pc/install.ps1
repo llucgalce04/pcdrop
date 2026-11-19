@@ -22,6 +22,9 @@ if (-not (Test-Path $configPath)) {
     'config.json creado'
 }
 
+# 1b. Overlay notifier (top-left cards), compiled with the C# compiler built into Windows
+& (Join-Path $here 'build-notifier.ps1')
+
 # 2. Notification identity ("PC Drop" with its icon in toasts and in Settings > Notifications)
 $aumid = 'HKCU:\Software\Classes\AppUserModelId\LlucG.PCDrop'
 New-Item -Path $aumid -Force | Out-Null
