@@ -60,15 +60,12 @@ enum ItemLoader {
             return .text(text)
         }
 
-        // Photos, videos and any other file
+        // Photos, videos and any other file, always the original like AirDrop: no JPEG conversion,
+        // no re-encoding. registeredTypeIdentifiers is ordered by fidelity, so the first image
+        // (HEIC, ProRAW/DNG, PNG...) or movie (HEVC .mov...) is the untouched file.
         let images = fileTypes.filter { $0.conforms(to: .image) }
         let movies = fileTypes.filter { $0.conforms(to: .movie) }
-        var chosen = images.first ?? movies.first ?? fileTypes.first
-        // Windows can't open HEIC out of the box: take the JPEG version when the sender offers one.
-        if let current = chosen, current.conforms(to: .heic) || current.conforms(to: .heif),
-           let jpeg = images.first(where: { $0.conforms(to: .jpeg) }) {
-            chosen = jpeg
-        }
+        let chosen = images.first ?? movies.first ?? fileTypes.first
         if let chosen, let file = await loadFile(provider, type: chosen, into: dir) {
             return .file(file)
         }
@@ -164,7 +161,7 @@ enum ItemLoader {
 
         var base = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if base.isEmpty { base = source.deletingPathExtension().lastPathComponent }
-        // "IMG_1234.HEIC" sent as JPEG must not become "IMG_1234.HEIC.jpg"
+        // A suggested name that already carries an extension ("IMG_1234.HEIC") must not get a second one
         let oldExt = (base as NSString).pathExtension
         if !oldExt.isEmpty, let known = UTType(filenameExtension: oldExt), !known.isDynamic {
             base = (base as NSString).deletingPathExtension

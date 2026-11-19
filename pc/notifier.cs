@@ -560,7 +560,12 @@ namespace PCDrop
                     {
                         var decoder = BitmapDecoder.Create(fs, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
                         var meta = decoder.Frames[0].Metadata as BitmapMetadata;
-                        object o = meta != null ? meta.GetQuery("/app1/ifd/{ushort=274}") : null;
+                        object o = null;
+                        if (meta != null)
+                        {
+                            try { o = meta.GetQuery("/app1/ifd/{ushort=274}"); } catch { }          // JPEG
+                            if (!(o is ushort)) { try { o = meta.GetQuery("System.Photo.Orientation"); } catch { } } // HEIC & others
+                        }
                         if (o is ushort)
                         {
                             ushort orientation = (ushort)o;
