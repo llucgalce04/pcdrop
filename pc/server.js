@@ -8,7 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
+const { kindOf, openerFor, NEEDS_OWN_DECODER } = require('./openers');
 const { pipeline, Transform } = require('stream');
 
 const ROOT = __dirname;
@@ -156,7 +157,7 @@ let notifierStarts = 0;
 
 function startNotifier() {
   if (cfg.overlay === false || !fs.existsSync(NOTIFIER)) return;
-  const child = spawn(NOTIFIER, [], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(NOTIFIER, ['--theme', cfg.theme || 'dark'], { stdio: ['pipe', 'pipe', 'ignore'] });
   notifier = child;
   notifierStarts++;
   const startedAt = Date.now();
@@ -207,14 +208,40 @@ function notify(card, fallbackToast) {
   }
 }
 
-const PHOTO_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.heic', '.heif', '.webp', '.tif', '.tiff', '.dng']);
-const VIDEO_EXT = new Set(['.mov', '.mp4', '.m4v', '.avi', '.mkv', '.hevc', '.3gp']);
+// ---------- Previews Windows can't make itself (HEIC, video frames) ----------
+// Made in memory with FFmpeg and handed straight to the notifier: nothing is written to disk,
+// only the untouched original stays in the PC Drop folder.
 
-function kindOf(file) {
-  const ext = path.extname(file).toLowerCase();
-  if (PHOTO_EXT.has(ext)) return 'photo';
-  if (VIDEO_EXT.has(ext)) return 'video';
-  return 'file';
+const FFMPEG = findFfmpeg();
+
+function findFfmpeg() {
+  if (cfg.ffmpeg && fs.existsSync(cfg.ffmpeg)) return cfg.ffmpeg;
+  try {
+    const out = spawnSync('where.exe', ['ffmpeg'], { encoding: 'utf8', windowsHide: true });
+    const first = (out.stdout || '').split(/\r?\n/).find((l) => l.trim());
+    return first ? first.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function previewOf(file) {
+  const video = kindOf(file) === 'video';
+  if (!FFMPEG || !(video || NEEDS_OWN_DECODER.has(path.extname(file).toLowerCase()))) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const args = ['-v', 'error', ...(video ? ['-ss', '0.3'] : []), '-i', file, '-frames:v', '1',
+      '-vf', 'scale=720:720:force_original_aspect_ratio=decrease', '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '4', 'pipe:1'];
+    const ff = spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks = [];
+    const timer = setTimeout(() => ff.kill(), 10_000);
+    ff.stdout.on('data', (c) => chunks.push(c));
+    ff.on('error', () => { clearTimeout(timer); resolve(null); });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const jpg = Buffer.concat(chunks);
+      resolve(code === 0 && jpg.length ? 'data:image/jpeg;base64,' + jpg.toString('base64') : null);
+    });
+  });
 }
 
 function openUrl(url) {
@@ -259,13 +286,13 @@ function flush(id) {
   clearTimeout(b.timer);
   const names = b.files.map((f) => path.basename(f));
   const kinds = b.files.map(kindOf);
-  const images = b.files.filter((f) => kindOf(f) === 'photo').slice(0, 3);
+  const images = b.files.filter((f) => kindOf(f) !== 'file').slice(0, 3);
   const base = { op: 'done', id, source: b.from, folder: SAVE_DIR, images };
   if (names.length === 1) {
     const f = encodeURIComponent(names[0]);
     const titles = { photo: 'Foto recibida', video: 'Vídeo recibido', file: 'Archivo recibido' };
     notify(
-      { ...base, kind: kinds[0], title: titles[kinds[0]], subtitle: names[0], path: b.files[0] },
+      { ...base, kind: kinds[0], title: titles[kinds[0]], subtitle: names[0], path: b.files[0], opener: openerFor(b.files[0]) },
       {
         title: `Recibido desde ${b.from}`,
         body: names[0],
@@ -422,8 +449,10 @@ function handleUpload(req, res, remote, who) {
       const secs = ((Date.now() - started) / 1000).toFixed(1);
       log('recibido', path.basename(dest), `${(size / 1048576).toFixed(1)}MB`, `${secs}s`, 'de', who.name, remote);
       sendJSON(res, 200, { saved: path.basename(dest), size });
-      sendToNotifier({ op: 'file', id: batch, kind, path: dest });
-      noteReceived(batch, total, dest, who.name);
+      previewOf(dest).then((thumb) => {
+        sendToNotifier({ op: 'file', id: batch, kind, path: dest, thumb });
+        noteReceived(batch, total, dest, who.name);
+      });
     } catch (e) {
       fs.rm(tmp, { force: true }, () => {});
       log('no se pudo guardar', name, e.message);

@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
+const { openerFor } = require('./openers');
 
 const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));
 const SAVE_DIR = path.resolve(cfg.saveDir || path.join(os.homedir(), 'Downloads', 'PC Drop'));
@@ -45,6 +46,8 @@ if (action === 'pair') {
     explorer(`"${SAVE_DIR}"`);
   } else if (action === 'show') {
     explorer(`/select,"${target}"`);
+  } else if (openerFor(target)) {
+    spawn(openerFor(target), [target], { detached: true, stdio: 'ignore' }).unref();
   } else {
     explorer(`"${target}"`);
   }

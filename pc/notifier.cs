@@ -1,19 +1,22 @@
 // PC Drop notifier: clean notification cards in the top-left corner.
-// A card appears as soon as a transfer starts (progress bar, pulsing photo placeholders),
-// photos pop in as they arrive (large preview like an iPhone notification, or a strip of
-// thumbnails for several), then the card waits a moment and slowly fades and blurs away.
+// A card appears as soon as a transfer starts (progress bar, pulsing placeholders), photos and
+// video frames pop in as they arrive (shown whole, never cropped: the card takes the photo's
+// shape), then the card waits a moment and slowly fades and blurs away.
 // Hover keeps a card (and rescues one that is fading). Click opens, right-click reveals.
 //
 // server.js keeps one instance running and writes one JSON object per line on stdin:
 //   {"op":"progress","id","kind","name","index","count","fraction","source"}
-//   {"op":"file","id","kind","path"}                       a file of the batch finished
-//   {"op":"done"|"show","id","fb","kind","title","subtitle","source","path","folder","url","images","count"}
+//   {"op":"file","id","kind","path","thumb"}        a file of the batch finished; thumb = in-memory
+//                                                  JPEG (data: URI) for formats WIC can't decode
+//   {"op":"done"|"show","id","fb","kind","title","subtitle","source","path","folder","url",
+//    "opener","images","count"}
 //   {"op":"fail","id","title","subtitle"}
-// When a full-screen app/game is in front it answers "SKIP <fb>" on stdout instead of
-// drawing, and the server falls back to a normal Windows notification.
+// When a full-screen app/game is in front it answers "SKIP <fb>" on stdout instead of drawing,
+// and the server falls back to a normal Windows notification.
 //
 // Built with the C# 5 compiler that ships with Windows (build-notifier.ps1). No SDK needed.
-// "notifier.exe --preview out.png" renders sample cards to a PNG.
+//   notifier.exe [--theme dark|light|auto]
+//   notifier.exe --preview out.png        renders sample cards to a PNG
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -38,14 +41,16 @@ namespace PCDrop
 {
     public class Msg
     {
-        public string Op = "show", Id = "", Fb, Kind = "file", Title = "", Subtitle = "", Source, Path, Folder, Url, Name;
+        public string Op = "show", Id = "", Fb, Kind = "file", Title = "", Subtitle = "", Source, Path, Folder, Url, Name, Opener, Thumb;
         public List<string> Images = new List<string>();
         public int Count = 1, Index;
         public double Fraction;
 
         public static Msg Parse(string json)
         {
-            var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            var serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = 64 * 1024 * 1024;
+            var d = serializer.Deserialize<Dictionary<string, object>>(json);
             var m = new Msg();
             m.Op = Str(d, "op") ?? "show";
             m.Id = Str(d, "id") ?? "";
@@ -58,6 +63,8 @@ namespace PCDrop
             m.Folder = Str(d, "folder");
             m.Url = Str(d, "url");
             m.Name = Str(d, "name");
+            m.Opener = Str(d, "opener");
+            m.Thumb = Str(d, "thumb");
             object v;
             if (d.TryGetValue("count", out v) && v != null) m.Count = Math.Max(1, Convert.ToInt32(v));
             if (d.TryGetValue("index", out v) && v != null) m.Index = Convert.ToInt32(v);
@@ -78,16 +85,17 @@ namespace PCDrop
             return d.TryGetValue(key, out v) && v != null ? v.ToString() : null;
         }
 
-        public bool IsPhotoKind
+        // Kinds that show a picture area (photos and video frames).
+        public bool IsVisual
         {
-            get { return Kind == "photo" || Kind == "photos"; }
+            get { return Kind == "photo" || Kind == "photos" || Kind == "video" || Kind == "videos"; }
         }
 
         public TimeSpan Hold
         {
             get
             {
-                if (IsPhotoKind) return TimeSpan.FromSeconds(Count > 1 ? 3.8 : 3.4);
+                if (IsVisual) return TimeSpan.FromSeconds(Count > 1 ? 3.8 : 3.4);
                 return TimeSpan.FromSeconds(2.8);
             }
         }
@@ -95,10 +103,16 @@ namespace PCDrop
 
     public class Palette
     {
+        public static string Theme = "dark"; // dark | light | auto (follow Windows)
         public Brush Surface, Edge, Primary, Secondary, Faint, CloseFill, Track, Placeholder, Accent;
         public double Shadow;
 
-        public static Palette Current() { return For(SystemUsesLightTheme()); }
+        public static Palette Current()
+        {
+            if (Theme == "light") return For(true);
+            if (Theme == "auto") return For(SystemUsesLightTheme());
+            return For(false);
+        }
 
         public static Palette For(bool light)
         {
@@ -196,12 +210,28 @@ namespace PCDrop
         public bool Finished { get; private set; }
 
         const double CardWidth = 360;
-        const double Inner = 332; // card width minus padding and border
+        const double Chrome = 28;          // padding + border around the content
+        const double Inner = CardWidth - Chrome;
+        const double MinCardWidth = 280;
+        const double MaxPhotoHeight = 400; // a single photo is shown whole, up to this tall
+        const double MaxStripHeight = 150;
+        const double PlaceholderHeight = 170;
         const double Gap = 6;
         static readonly FontFamily TextFont = new FontFamily("Segoe UI Variable Text, Segoe UI");
         static readonly FontFamily IconFont = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
+        static readonly HashSet<string> VideoExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mov", ".mp4", ".m4v", ".avi", ".mkv", ".hevc", ".3gp" };
+
+        // In-memory previews from the server (HEIC, video frames). Never written to disk.
+        static readonly Dictionary<string, string> thumbs = new Dictionary<string, string>();
         static ImageSource appIcon;
         static bool appIconLoaded;
+
+        class Cell
+        {
+            public Border Box;
+            public double Aspect = 1;
+            public bool Filled;
+        }
 
         readonly Palette p;
         readonly DispatcherTimer timer = new DispatcherTimer();
@@ -213,19 +243,27 @@ namespace PCDrop
         readonly Grid progress = new Grid();
         readonly ScaleTransform progressFill = new ScaleTransform(0, 1);
         readonly Border close = new Border();
-        readonly List<Border> cells = new List<Border>();
-        readonly List<string> photos = new List<string>();
+        readonly List<Cell> cells = new List<Cell>();
+        readonly List<string> shown = new List<string>();
         readonly TextBlock title, subtitle, when;
         Msg info;
-        Grid preview;
+        StackPanel preview;
         int filled, extra, generation;
         bool allPhotos = true, allVideos = true;
+
+        public static void RememberThumb(string path, string data)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(data)) return;
+            if (thumbs.Count > 30) thumbs.Clear();
+            thumbs[path] = data;
+        }
 
         public Card(Msg m, Palette palette, bool loading)
         {
             info = m;
             p = palette;
             Width = CardWidth;
+            HorizontalAlignment = HorizontalAlignment.Left;
             Margin = new Thickness(0, 0, 0, 10);
             Opacity = Still ? 1 : 0;
             Cursor = Cursors.Hand;
@@ -243,7 +281,7 @@ namespace PCDrop
             surface.Background = p.Surface;
             surface.BorderBrush = p.Edge;
             surface.BorderThickness = new Thickness(1);
-            surface.Padding = new Thickness(12, 10, 14, 12);
+            surface.Padding = new Thickness(13, 10, 13, 13);
             var shadow = new DropShadowEffect();
             shadow.BlurRadius = 30;
             shadow.ShadowDepth = 8;
@@ -275,10 +313,10 @@ namespace PCDrop
             body.Margin = new Thickness(0, 8, 0, 0);
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            bool hasTile = !m.IsPhotoKind;
+            bool hasTile = !m.IsVisual;
             if (hasTile)
             {
-                var tile = Tile(m.Count > 1 && m.Kind != "videos" ? "files" : m.Kind, m.Count);
+                var tile = Tile(m.Count > 1 ? "files" : m.Kind, m.Count);
                 Grid.SetColumn(tile, 0);
                 body.Children.Add(tile);
             }
@@ -296,7 +334,7 @@ namespace PCDrop
             body.Children.Add(texts);
             content.Children.Add(body);
 
-            if (m.IsPhotoKind) EnsurePreview(m.Count);
+            if (m.IsVisual) EnsurePreview(m.Count);
 
             BuildClose();
             Children.Add(close);
@@ -358,7 +396,7 @@ namespace PCDrop
             return img;
         }
 
-        // Blue tile with a glyph, for anything that isn't a photo.
+        // Blue tile with a glyph, for anything without a picture.
         FrameworkElement Tile(string kind, int count)
         {
             var host = new Grid();
@@ -368,14 +406,7 @@ namespace PCDrop
             var tile = new Border();
             tile.CornerRadius = new CornerRadius(11);
             tile.Background = new LinearGradientBrush(Palette.Argb(0xFF2068EE), Palette.Argb(0xFF00C2FF), 45);
-            var glyph = new TextBlock();
-            glyph.Text = Glyph(kind);
-            glyph.FontFamily = IconFont;
-            glyph.FontSize = 19;
-            glyph.Foreground = Brushes.White;
-            glyph.HorizontalAlignment = HorizontalAlignment.Center;
-            glyph.VerticalAlignment = VerticalAlignment.Center;
-            tile.Child = glyph;
+            tile.Child = Glyph(Symbol(kind), 19, Brushes.White);
             host.Children.Add(tile);
             if (count > 1)
             {
@@ -399,7 +430,19 @@ namespace PCDrop
             return host;
         }
 
-        static string Glyph(string kind)
+        static TextBlock Glyph(string symbol, double size, Brush color)
+        {
+            var g = new TextBlock();
+            g.Text = symbol;
+            g.FontFamily = IconFont;
+            g.FontSize = size;
+            g.Foreground = color;
+            g.HorizontalAlignment = HorizontalAlignment.Center;
+            g.VerticalAlignment = VerticalAlignment.Center;
+            return g;
+        }
+
+        static string Symbol(string kind)
         {
             switch (kind)
             {
@@ -442,113 +485,191 @@ namespace PCDrop
             close.VerticalAlignment = VerticalAlignment.Top;
             close.Margin = new Thickness(0, 7, 8, 0);
             close.Opacity = 0;
-            var x = new TextBlock();
-            x.Text = "";
-            x.FontFamily = IconFont;
-            x.FontSize = 9;
-            x.Foreground = p.Secondary;
-            x.HorizontalAlignment = HorizontalAlignment.Center;
-            x.VerticalAlignment = VerticalAlignment.Center;
-            close.Child = x;
+            close.Child = Glyph("", 9, p.Secondary);
             close.MouseLeftButtonUp += (s, e) => { e.Handled = true; Dismiss(true); };
         }
 
-        // Photo area: one large preview, or a strip of up to 3 thumbnails (+N on the last one).
+        // ---------- Picture area ----------
+
+        // One photo shown whole, or a row of up to 3 (each keeps its shape, +N on the last).
         void EnsurePreview(int total)
         {
             if (preview != null) return;
             int n = total <= 1 ? 1 : Math.Min(total, 3);
             extra = total - n;
-            preview = new Grid();
+            preview = new StackPanel();
+            preview.Orientation = Orientation.Horizontal;
+            preview.HorizontalAlignment = HorizontalAlignment.Center;
             preview.Margin = new Thickness(0, 10, 0, 0);
-            double h = n == 1 ? 170 : Math.Min(130, (Inner - Gap * (n - 1)) / n);
             for (int i = 0; i < n; i++)
             {
-                if (i > 0) preview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Gap) });
-                preview.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                var cell = new Border();
-                cell.CornerRadius = new CornerRadius(n == 1 ? 12 : 9);
-                cell.Background = p.Placeholder;
-                cell.Height = h;
-                Grid.SetColumn(cell, i * 2);
-                preview.Children.Add(cell);
+                var cell = new Cell();
+                cell.Box = new Border();
+                cell.Box.CornerRadius = new CornerRadius(n == 1 ? 12 : 9);
+                cell.Box.Background = p.Placeholder;
+                cell.Box.Margin = new Thickness(i == 0 ? 0 : Gap, 0, 0, 0);
+                preview.Children.Add(cell.Box);
                 cells.Add(cell);
-                Pulse(cell);
+                Pulse(cell.Box);
             }
             content.Children.Add(preview);
+            Layout(false);
+        }
+
+        void Layout(bool animate)
+        {
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            double cardWidth = CardWidth;
+            if (cells.Count == 1)
+            {
+                var c = cells[0];
+                double w = Inner, h = PlaceholderHeight;
+                if (c.Filled)
+                {
+                    h = Inner / c.Aspect;
+                    if (h > MaxPhotoHeight)
+                    {
+                        h = MaxPhotoHeight;
+                        w = h * c.Aspect;
+                    }
+                    cardWidth = Math.Max(MinCardWidth, w + Chrome);
+                }
+                Resize(c.Box, w, h, animate, ease);
+            }
+            else if (cells.Count > 1)
+            {
+                double sum = 0;
+                foreach (var c in cells) sum += c.Aspect;
+                double h = Math.Min(MaxStripHeight, (Inner - Gap * (cells.Count - 1)) / sum);
+                foreach (var c in cells) Resize(c.Box, c.Aspect * h, h, animate, ease);
+            }
+            if (animate && !Still) To(this, WidthProperty, cardWidth, 340, ease);
+            else Width = cardWidth;
+        }
+
+        static void Resize(FrameworkElement e, double w, double h, bool animate, IEasingFunction ease)
+        {
+            if (!animate || Still || double.IsNaN(e.Width))
+            {
+                e.BeginAnimation(WidthProperty, null);
+                e.BeginAnimation(HeightProperty, null);
+                e.Width = w;
+                e.Height = h;
+                return;
+            }
+            To(e, WidthProperty, w, 340, ease);
+            To(e, HeightProperty, h, 340, ease);
         }
 
         public void AddPhoto(string path)
         {
-            if (string.IsNullOrEmpty(path) || photos.Contains(path)) return;
-            photos.Add(path);
+            if (string.IsNullOrEmpty(path) || shown.Contains(path)) return;
+            shown.Add(path);
             EnsurePreview(Math.Max(info.Count, 1));
             if (filled >= cells.Count) return;
             var cell = cells[filled++];
+            bool video = VideoExt.Contains(System.IO.Path.GetExtension(path));
             bool single = cells.Count == 1;
-            BitmapSource img = Thumbnail(path, single ? 720 : 280);
-            cell.BeginAnimation(OpacityProperty, null);
-            cell.Opacity = 1;
+
+            string data;
+            BitmapSource img = thumbs.TryGetValue(path, out data) ? FromData(data) : null;
+            if (img == null && !video) img = FromFile(path, single ? 720 : 300);
+
+            cell.Box.BeginAnimation(OpacityProperty, null);
+            cell.Box.Opacity = 1;
+            var overlay = new Grid();
             if (img == null)
             {
-                // e.g. HEIC without the HEVC codec: keep a calm placeholder
-                var glyph = new TextBlock();
-                glyph.Text = "";
-                glyph.FontFamily = IconFont;
-                glyph.FontSize = 22;
-                glyph.Foreground = p.Faint;
-                glyph.HorizontalAlignment = HorizontalAlignment.Center;
-                glyph.VerticalAlignment = VerticalAlignment.Center;
-                cell.Child = glyph;
+                overlay.Children.Add(Glyph(video ? "" : "", 22, p.Faint));
             }
             else
             {
+                cell.Aspect = Math.Max(0.3, Math.Min(3.5, img.PixelWidth / (double)img.PixelHeight));
+                cell.Filled = true;
                 var brush = new ImageBrush(img);
                 brush.Stretch = Stretch.UniformToFill;
-                cell.Background = brush;
+                cell.Box.Background = brush;
                 if (!Still)
                 {
-                    cell.Opacity = 0;
-                    To(cell, OpacityProperty, 1, 320, null);
+                    cell.Box.Opacity = 0;
+                    To(cell.Box, OpacityProperty, 1, 320, null);
                 }
-                if (single)
-                {
-                    double target = Math.Max(120, Math.Min(230, Inner * img.PixelHeight / (double)img.PixelWidth));
-                    To(cell, HeightProperty, target, 340, new CubicEase { EasingMode = EasingMode.EaseOut });
-                }
+                if (video) overlay.Children.Add(PlayBadge(single ? 44 : 30));
             }
             if (filled == cells.Count && extra > 0)
             {
                 var more = new Border();
-                more.CornerRadius = cell.CornerRadius;
+                more.CornerRadius = cell.Box.CornerRadius;
                 more.Background = Palette.Solid(0x66000000);
                 var t = MakeText("+" + extra, 17, FontWeights.SemiBold, Brushes.White);
                 t.HorizontalAlignment = HorizontalAlignment.Center;
                 t.VerticalAlignment = VerticalAlignment.Center;
                 more.Child = t;
-                cell.Child = more;
+                overlay.Children.Add(more);
             }
+            cell.Box.Child = overlay;
+            Layout(true);
         }
 
-        // When fewer photos arrived than placeholders were shown, rebuild the strip to fit.
+        static FrameworkElement PlayBadge(double size)
+        {
+            var circle = new Border();
+            circle.Width = size;
+            circle.Height = size;
+            circle.CornerRadius = new CornerRadius(size / 2);
+            circle.Background = Palette.Solid(0x8C000000);
+            circle.BorderBrush = Palette.Solid(0x59FFFFFF);
+            circle.BorderThickness = new Thickness(1);
+            circle.HorizontalAlignment = HorizontalAlignment.Center;
+            circle.VerticalAlignment = VerticalAlignment.Center;
+            var g = Glyph("", size * 0.38, Brushes.White);
+            g.Margin = new Thickness(size * 0.06, 0, 0, 0);
+            circle.Child = g;
+            return circle;
+        }
+
+        // When fewer pictures arrived than placeholders were shown, rebuild the row to fit.
         void TrimPreview()
         {
             if (preview == null || filled == cells.Count) return;
-            var keep = new List<string>(photos);
+            var keep = new List<string>(shown);
             content.Children.Remove(preview);
             preview = null;
             cells.Clear();
-            photos.Clear();
+            shown.Clear();
             filled = 0;
-            if (keep.Count == 0) return;
+            if (keep.Count == 0)
+            {
+                Width = CardWidth;
+                return;
+            }
             int count = info.Count;
             info.Count = keep.Count;
             foreach (string path in keep) AddPhoto(path);
             info.Count = count;
         }
 
+        static BitmapSource FromData(string data)
+        {
+            if (string.IsNullOrEmpty(data)) return null;
+            int comma = data.IndexOf(',');
+            if (comma < 0) return null;
+            try
+            {
+                byte[] bytes = Convert.FromBase64String(data.Substring(comma + 1));
+                var image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = new MemoryStream(bytes);
+                image.EndInit();
+                image.Freeze();
+                return image;
+            }
+            catch { return null; }
+        }
+
         // Correctly rotated, downscaled bitmap (iPhone photos carry an EXIF orientation).
-        static BitmapSource Thumbnail(string path, int width)
+        static BitmapSource FromFile(string path, int width)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
             try
@@ -563,8 +684,8 @@ namespace PCDrop
                         object o = null;
                         if (meta != null)
                         {
-                            try { o = meta.GetQuery("/app1/ifd/{ushort=274}"); } catch { }          // JPEG
-                            if (!(o is ushort)) { try { o = meta.GetQuery("System.Photo.Orientation"); } catch { } } // HEIC & others
+                            try { o = meta.GetQuery("/app1/ifd/{ushort=274}"); } catch { }
+                            if (!(o is ushort)) { try { o = meta.GetQuery("System.Photo.Orientation"); } catch { } }
                         }
                         if (o is ushort)
                         {
@@ -599,7 +720,7 @@ namespace PCDrop
             info.Count = Math.Max(1, m.Count);
             if (m.Kind != "photo") allPhotos = false;
             if (m.Kind != "video") allVideos = false;
-            if (m.Kind == "photo") EnsurePreview(info.Count);
+            if (m.Kind == "photo" || m.Kind == "video") EnsurePreview(info.Count);
             double f = Math.Max(0, Math.Min(1, m.Fraction));
             string pct = ((int)Math.Round(f * 100)).ToString() + " %";
             if (info.Count > 1)
@@ -770,8 +891,10 @@ namespace PCDrop
         {
             try
             {
+                bool hasFile = !string.IsNullOrEmpty(info.Path) && File.Exists(info.Path);
                 if (info.Kind == "link" && !string.IsNullOrEmpty(info.Url)) Process.Start(info.Url);
-                else if (!string.IsNullOrEmpty(info.Path) && File.Exists(info.Path)) Process.Start(info.Path);
+                else if (hasFile && !string.IsNullOrEmpty(info.Opener)) Process.Start(info.Opener, "\"" + info.Path + "\"");
+                else if (hasFile) Process.Start(info.Path);
                 else if (!string.IsNullOrEmpty(info.Folder)) Process.Start("explorer.exe", "\"" + info.Folder + "\"");
             }
             catch { Reveal(); }
@@ -831,7 +954,8 @@ namespace PCDrop
                     card.SetProgress(m);
                     break;
                 case "file":
-                    if (card != null && m.Kind == "photo") card.AddPhoto(m.Path);
+                    Card.RememberThumb(m.Path, m.Thumb);
+                    if (card != null && (m.Kind == "photo" || m.Kind == "video")) card.AddPhoto(m.Path);
                     break;
                 case "fail":
                     closedEarly.Remove(m.Id);
@@ -890,7 +1014,11 @@ namespace PCDrop
         [STAThread]
         public static int Main(string[] args)
         {
-            if (args.Length == 2 && args[0] == "--preview") return Preview.Render(args[1]);
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (args[i] == "--theme") Palette.Theme = args[i + 1].ToLowerInvariant();
+            }
+            if (args.Length >= 2 && args[0] == "--preview") return Preview.Render(args[1]);
 
             var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             output.AutoFlush = true;
@@ -923,25 +1051,40 @@ namespace PCDrop
         }
     }
 
-    // Renders sample cards (light and dark) to a PNG, for checking the design.
+    // Renders sample cards in the current theme to a PNG, for checking the design.
     static class Preview
     {
         public static int Render(string outPath)
         {
             Card.Still = true;
             string dir = System.IO.Path.GetTempPath();
-            string a = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-a.png"), 1200, 800, 0xFFFF9F5A, 0xFF7059E0);
-            string b = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-b.png"), 800, 1000, 0xFF3BC9DB, 0xFF1E3A8A);
-            string c = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-c.png"), 1000, 1000, 0xFFFFD166, 0xFFEF476F);
+            string landscape = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-a.png"), 1200, 800, 0xFFFF9F5A, 0xFF7059E0);
+            string portrait = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-b.png"), 900, 1200, 0xFF3BC9DB, 0xFF1E3A8A);
+            string square = SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-c.png"), 1000, 1000, 0xFFFFD166, 0xFFEF476F);
+            // A "video" whose frame came from the server in memory, like a real .mov would.
+            string video = System.IO.Path.Combine(dir, "pcdrop-sample.mov");
+            Card.RememberThumb(video, "data:image/png;base64," + Convert.ToBase64String(File.ReadAllBytes(
+                SamplePhoto(System.IO.Path.Combine(dir, "pcdrop-sample-d.png"), 1280, 720, 0xFF7BD389, 0xFF1D4E89))));
 
-            var root = new StackPanel();
-            root.Orientation = Orientation.Horizontal;
-            root.Children.Add(Column(Palette.For(true), a, b, c, 0xFFDCE3EE, 0xFFB9C7DD));
-            root.Children.Add(Column(Palette.For(false), a, b, c, 0xFF2C3550, 0xFF141824));
+            var p = Palette.Current();
+            var columns = new StackPanel();
+            columns.Orientation = Orientation.Horizontal;
+            columns.Children.Add(Column(p, Done(p, "photo", "Foto recibida", "IMG_4823.HEIC", portrait),
+                                           Loading(p, "photo", 1, 0, 0.45, "IMG_4824.HEIC")));
+            var batch = Loading(p, "photo", 5, 2, 0.52, null);
+            batch.AddPhoto(landscape);
+            batch.AddPhoto(square);
+            columns.Children.Add(Column(p, Done(p, "photo", "Foto recibida", "IMG_4821.HEIC", landscape),
+                                           Done(p, "video", "Vídeo recibido", "IMG_4825.MOV", video),
+                                           batch));
+
+            var root = new Border();
+            root.Background = new LinearGradientBrush(Palette.Argb(0xFF2C3550), Palette.Argb(0xFF141824), 90);
+            root.Child = columns;
             root.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             root.Arrange(new Rect(root.DesiredSize));
             root.UpdateLayout();
-            double scale = 1.5;
+            double scale = 1.25;
             var bmp = new RenderTargetBitmap((int)(root.ActualWidth * scale), (int)(root.ActualHeight * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
             bmp.Render(root);
             var png = new PngBitmapEncoder();
@@ -950,54 +1093,42 @@ namespace PCDrop
             return 0;
         }
 
-        static Msg Make(string op, string kind, string title, string subtitle, int count)
+        static FrameworkElement Column(Palette p, params Card[] cards)
+        {
+            var panel = new StackPanel();
+            panel.Width = 380;
+            panel.Margin = new Thickness(20, 16, 8, 24);
+            foreach (var c in cards) panel.Children.Add(c);
+            return panel;
+        }
+
+        static Card Done(Palette p, string kind, string title, string subtitle, string image)
         {
             var m = new Msg();
-            m.Op = op;
+            m.Op = "done";
             m.Kind = kind;
             m.Title = title;
             m.Subtitle = subtitle;
             m.Source = "iPhone";
-            m.Count = count;
-            return m;
+            m.Images.Add(image);
+            var card = new Card(m, p, false);
+            card.Complete(m);
+            return card;
         }
 
-        static FrameworkElement Column(Palette p, string a, string b, string c, uint top, uint bottom)
+        static Card Loading(Palette p, string kind, int count, int index, double fraction, string name)
         {
-            var panel = new StackPanel();
-            var box = new Border();
-            box.Background = new LinearGradientBrush(Palette.Argb(top), Palette.Argb(bottom), 90);
-            box.Padding = new Thickness(20, 16, 28, 34);
-            box.Child = panel;
-
-            var done = Make("done", "photo", "Foto recibida", "IMG_4821.jpg", 1);
-            done.Images.Add(a);
-            var c1 = new Card(done, p, false);
-            c1.Complete(done);
-            panel.Children.Add(c1);
-
-            var loading = Make("progress", "photo", "", "", 1);
-            loading.Name = "IMG_4822.jpg";
-            loading.Fraction = 0.45;
-            var c2 = new Card(loading, p, true);
-            c2.SetProgress(loading);
-            panel.Children.Add(c2);
-
-            var batch = Make("progress", "photo", "", "", 5);
-            batch.Index = 2;
-            batch.Fraction = 0.52;
-            var c3 = new Card(batch, p, true);
-            c3.SetProgress(batch);
-            c3.AddPhoto(b);
-            c3.AddPhoto(c);
-            panel.Children.Add(c3);
-
-            var file = Make("done", "file", "Archivo recibido", "Factura noviembre.pdf", 1);
-            var c4 = new Card(file, p, false);
-            c4.Complete(file);
-            c4.ShowFaded(0.5, 7);
-            panel.Children.Add(c4);
-            return box;
+            var m = new Msg();
+            m.Op = "progress";
+            m.Kind = kind;
+            m.Source = "iPhone";
+            m.Count = count;
+            m.Index = index;
+            m.Fraction = fraction;
+            m.Name = name;
+            var card = new Card(m, p, true);
+            card.SetProgress(m);
+            return card;
         }
 
         // A soft "sunset" picture so the preview shows real-looking photos.
@@ -1007,7 +1138,8 @@ namespace PCDrop
             using (var dc = visual.RenderOpen())
             {
                 dc.DrawRectangle(new LinearGradientBrush(Palette.Argb(sky), Palette.Argb(ground), 90), null, new Rect(0, 0, w, h));
-                dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(220, 255, 244, 214)), null, new Point(w * 0.68, h * 0.42), w * 0.09, w * 0.09);
+                double r = Math.Min(w, h) * 0.11;
+                dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(220, 255, 244, 214)), null, new Point(w * 0.66, h * 0.4), r, r);
                 var hill = new StreamGeometry();
                 using (var g = hill.Open())
                 {
