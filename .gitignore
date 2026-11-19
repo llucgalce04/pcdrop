@@ -1,6 +1,6 @@
-# Secrets (token lives only on the PC and in GitHub secrets)
+# Secrets (admin token + paired iPhones live only on the PC)
 pc/config.json
-ios/Shared/Secrets.swift
+pc/config.json.tmp
 
 # Logs
 pc/*.log

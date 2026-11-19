@@ -18,22 +18,6 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Write Secrets.swift
-        env:
-          PCDROP_TOKEN: ${{ secrets.PCDROP_TOKEN }}
-          PCDROP_HOSTS: ${{ secrets.PCDROP_HOSTS }}
-        run: |
-          if [ -z "$PCDROP_TOKEN" ] || [ -z "$PCDROP_HOSTS" ]; then
-            echo "Faltan los secrets PCDROP_TOKEN / PCDROP_HOSTS"; exit 1
-          fi
-          hosts=$(echo "$PCDROP_HOSTS" | tr -d ' ' | awk -F',' '{for(i=1;i<=NF;i++){printf "%s\"%s\"", (i>1?", ":""), $i}}')
-          {
-            echo "enum Secrets {"
-            echo "    static let token = \"$PCDROP_TOKEN\""
-            echo "    static let hosts: [String] = [$hosts]"
-            echo "}"
-          } > ios/Shared/Secrets.swift
-
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate

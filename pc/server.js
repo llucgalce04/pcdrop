@@ -1,5 +1,7 @@
 'use strict';
-// PC Drop receiver: accepts files, links and text from the PC Drop iPhone app.
+// PC Drop receiver: accepts files, links and text from paired iPhones.
+// Pairing works like Bluetooth: the phone asks, the PC shows a code + Allow/Deny,
+// and an approved phone gets its own token. Nothing about this PC is baked into the app.
 // No dependencies. Config lives in config.json next to this file.
 const http = require('http');
 const fs = require('fs');
@@ -10,20 +12,34 @@ const { spawn } = require('child_process');
 const { pipeline } = require('stream');
 
 const ROOT = __dirname;
-const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+const CONFIG_PATH = path.join(ROOT, 'config.json');
+const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 const PORT = cfg.port || 8765;
 const SAVE_DIR = path.resolve(cfg.saveDir || path.join(os.homedir(), 'Downloads', 'PC Drop'));
 const NAME = cfg.name || os.hostname();
-const TOKEN = Buffer.from(String(cfg.token || ''));
+const ADMIN_TOKEN = String(cfg.token || ''); // local only: used by open.js to approve pairings
 const LOG_FILE = path.join(ROOT, 'pcdrop.log');
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const BATCH_TIMEOUT_MS = 60_000;
+const PAIR_TTL_MS = 120_000;
+const MAX_PENDING_PAIRS = 3;
 
-if (TOKEN.length < 16) {
+if (ADMIN_TOKEN.length < 16) {
   console.error('config.json: falta el token');
   process.exit(1);
 }
+cfg.devices = Array.isArray(cfg.devices) ? cfg.devices : [];
+if (!cfg.id) {
+  cfg.id = crypto.randomBytes(8).toString('hex');
+  saveConfig();
+}
 fs.mkdirSync(SAVE_DIR, { recursive: true });
+
+function saveConfig() {
+  const tmp = CONFIG_PATH + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2));
+  fs.renameSync(tmp, CONFIG_PATH);
+}
 
 function log(...parts) {
   const line = `[${new Date().toISOString()}] ${parts.join(' ')}\n`;
@@ -48,11 +64,22 @@ function sendJSON(res, code, obj) {
   res.end(body);
 }
 
-function authorized(req) {
-  const m = /^Bearer\s+(.+)$/.exec(req.headers.authorization || '');
-  if (!m) return false;
-  const given = Buffer.from(m[1].trim());
-  return given.length === TOKEN.length && crypto.timingSafeEqual(given, TOKEN);
+function sameToken(given, expected) {
+  const a = Buffer.from(given);
+  const b = Buffer.from(String(expected));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isLoopback(ip) {
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
+// The paired device (or the local admin) behind a request, or null.
+function whoIs(req, remote) {
+  const m = /^Bearer\s+(\S+)$/.exec(req.headers.authorization || '');
+  if (!m) return null;
+  if (isLoopback(remote) && sameToken(m[1], ADMIN_TOKEN)) return { name: 'este PC', admin: true };
+  return cfg.devices.find((d) => sameToken(m[1], d.token)) || null;
 }
 
 function isTailscale(ip) {
@@ -60,17 +87,17 @@ function isTailscale(ip) {
   return a === 100 && b >= 64 && b <= 127;
 }
 
-// LAN addresses the phone can cache, so it still finds us when Tailscale is off.
-function lanAddresses() {
-  const out = [];
+// Every address a paired phone may use: Tailscale first (works away from home), then LAN.
+function addresses() {
+  const tailscale = [];
+  const lan = [];
   for (const list of Object.values(os.networkInterfaces())) {
     for (const a of list || []) {
-      if ((a.family !== 'IPv4' && a.family !== 4) || a.internal) continue;
-      if (a.address.startsWith('169.254.') || isTailscale(a.address)) continue;
-      out.push(a.address);
+      if ((a.family !== 'IPv4' && a.family !== 4) || a.internal || a.address.startsWith('169.254.')) continue;
+      (isTailscale(a.address) ? tailscale : lan).push(a.address);
     }
   }
-  return out;
+  return [...tailscale, ...lan];
 }
 
 function safeName(raw) {
@@ -106,6 +133,7 @@ function reservePath(name) {
 // ---------- Windows integration ----------
 
 function toast(data) {
+  if (cfg.noToasts) return log('toast (silenciado):', data.title, '|', data.body);
   const arg = Buffer.from(JSON.stringify(data), 'utf8').toString('base64');
   const ps = spawn('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -139,11 +167,11 @@ function setClipboard(text) {
 
 const batches = new Map();
 
-function noteReceived(batchId, total, filePath) {
+function noteReceived(batchId, total, filePath, from) {
   const id = batchId || crypto.randomBytes(4).toString('hex');
   let b = batches.get(id);
   if (!b) {
-    b = { files: [], total: Math.max(1, total), timer: null };
+    b = { files: [], total: Math.max(1, total), from, timer: null };
     batches.set(id, b);
   }
   b.files.push(filePath);
@@ -161,7 +189,7 @@ function flush(id) {
   if (names.length === 1) {
     const f = encodeURIComponent(names[0]);
     toast({
-      title: 'Recibido desde el iPhone',
+      title: `Recibido desde ${b.from}`,
       body: names[0],
       launch: `pcdrop://open?f=${f}`,
       actions: [
@@ -173,7 +201,7 @@ function flush(id) {
     const rest = names.length - 2;
     const shown = names.slice(0, 2).join(', ');
     toast({
-      title: `${names.length} archivos recibidos`,
+      title: `${names.length} archivos recibidos desde ${b.from}`,
       body: rest > 0 ? `${shown} y ${rest} más` : shown,
       launch: 'pcdrop://folder',
       actions: [{ label: 'Abrir carpeta', uri: 'pcdrop://folder' }],
@@ -181,9 +209,85 @@ function flush(id) {
   }
 }
 
-// ---------- Handlers ----------
+// ---------- Pairing ----------
 
-function handleUpload(req, res, remote) {
+const pairs = new Map(); // id -> { code, device, ip, created, status, token }
+
+function pairExpired(p) {
+  return p.status === 'pending' && Date.now() - p.created > PAIR_TTL_MS;
+}
+
+function prunePairs() {
+  for (const [id, p] of pairs) {
+    if (Date.now() - p.created > PAIR_TTL_MS + 60_000) pairs.delete(id);
+  }
+}
+
+function handlePairRequest(body, res, remote) {
+  prunePairs();
+  // A new request from the same phone replaces its previous one.
+  for (const p of pairs.values()) {
+    if (p.ip === remote && p.status === 'pending') p.status = 'expired';
+  }
+  const open = [...pairs.values()].filter((p) => p.status === 'pending' && !pairExpired(p));
+  if (open.length >= MAX_PENDING_PAIRS) {
+    return sendJSON(res, 429, { error: 'Demasiadas solicitudes, espera un momento' });
+  }
+  const device = String(body.device || 'iPhone').replace(/[^\p{L}\p{N} '’._-]/gu, '').trim().slice(0, 40) || 'iPhone';
+  const id = crypto.randomBytes(16).toString('hex');
+  const code = String(crypto.randomInt(1000, 10000));
+  pairs.set(id, { code, device, ip: remote, created: Date.now(), status: 'pending', token: null });
+  log('emparejamiento solicitado', device, 'desde', remote, 'código', code);
+  toast({
+    title: `${device} quiere enviarte archivos`,
+    body: `Código ${code}. Permite solo si es el mismo que ves en el iPhone.`,
+    scenario: 'reminder',
+    actions: [
+      { label: 'Permitir', uri: `pcdrop://pair?id=${id}&allow=1` },
+      { label: 'Rechazar', uri: `pcdrop://pair?id=${id}&allow=0` },
+    ],
+  });
+  sendJSON(res, 200, { id, code, expiresIn: PAIR_TTL_MS / 1000 });
+}
+
+function handlePairStatus(url, res, remote) {
+  const p = pairs.get(url.searchParams.get('id') || '');
+  if (!p || p.ip !== remote) return sendJSON(res, 200, { status: 'unknown' });
+  if (pairExpired(p)) p.status = 'expired';
+  if (p.status !== 'approved') return sendJSON(res, 200, { status: p.status });
+  pairs.delete(url.searchParams.get('id')); // the token is handed out exactly once
+  sendJSON(res, 200, { status: 'approved', token: p.token, pc: { id: cfg.id, name: NAME }, hosts: addresses() });
+}
+
+function handlePairDecide(body, res) {
+  const p = pairs.get(String(body.id || ''));
+  if (!p || p.status !== 'pending' || pairExpired(p)) {
+    toast({ title: 'Solicitud caducada', body: 'Vuelve a tocar el PC en el iPhone para emparejar.' });
+    return sendJSON(res, 404, { error: 'Solicitud caducada' });
+  }
+  if (body.allow) {
+    p.token = crypto.randomBytes(32).toString('hex');
+    p.status = 'approved';
+    cfg.devices.push({
+      id: crypto.randomBytes(4).toString('hex'),
+      name: p.device,
+      token: p.token,
+      added: new Date().toISOString(),
+      firstIp: p.ip,
+    });
+    saveConfig();
+    log('emparejado', p.device, 'desde', p.ip);
+    toast({ title: `${p.device} emparejado`, body: 'Ya puede enviarte archivos a este PC.' });
+  } else {
+    p.status = 'denied';
+    log('emparejamiento rechazado', p.device, 'desde', p.ip);
+  }
+  sendJSON(res, 200, { ok: true });
+}
+
+// ---------- Transfers ----------
+
+function handleUpload(req, res, remote, who) {
   const name = safeName(req.headers['x-filename']);
   const total = parseInt(req.headers['x-total'], 10) || 1;
   const batch = String(req.headers['x-batch'] || '').slice(0, 64);
@@ -202,9 +306,9 @@ function handleUpload(req, res, remote) {
       fs.renameSync(tmp, dest);
       const size = fs.statSync(dest).size;
       const secs = ((Date.now() - started) / 1000).toFixed(1);
-      log('recibido', path.basename(dest), `${(size / 1048576).toFixed(1)}MB`, `${secs}s`, 'desde', remote);
+      log('recibido', path.basename(dest), `${(size / 1048576).toFixed(1)}MB`, `${secs}s`, 'de', who.name, remote);
       sendJSON(res, 200, { saved: path.basename(dest), size });
-      noteReceived(batch, total, dest);
+      noteReceived(batch, total, dest, who.name);
     } catch (e) {
       fs.rm(tmp, { force: true }, () => {});
       log('no se pudo guardar', name, e.message);
@@ -228,12 +332,12 @@ function readJSON(req, res, fn) {
   req.on('end', async () => {
     let body;
     try {
-      body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
     } catch {
       return sendJSON(res, 400, { error: 'JSON inválido' });
     }
     try {
-      await fn(body, res);
+      await fn(body);
     } catch (e) {
       log('error', e.message);
       sendJSON(res, 500, { error: e.message });
@@ -241,25 +345,25 @@ function readJSON(req, res, fn) {
   });
 }
 
-function handleLink(body, res) {
+function handleLink(body, res, who) {
   let u;
   try { u = new URL(String(body.url || '')); } catch { return sendJSON(res, 400, { error: 'Enlace inválido' }); }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     return sendJSON(res, 400, { error: 'Solo se pueden abrir enlaces web' });
   }
   openUrl(u.href);
-  log('enlace', u.href);
-  toast({ title: 'Enlace abierto desde el iPhone', body: u.href, launch: u.href });
+  log('enlace de', who.name, u.href);
+  toast({ title: `Enlace abierto desde ${who.name}`, body: u.href, launch: u.href });
   sendJSON(res, 200, { ok: true });
 }
 
-async function handleText(body, res) {
+async function handleText(body, res, who) {
   const text = String(body.text || '');
   if (!text) return sendJSON(res, 400, { error: 'Texto vacío' });
   await setClipboard(text);
-  log('texto', `${text.length} caracteres`);
+  log('texto de', who.name, `${text.length} caracteres`);
   const preview = text.length > 120 ? text.slice(0, 117) + '…' : text;
-  toast({ title: 'Texto copiado al portapapeles', body: preview });
+  toast({ title: `Texto copiado desde ${who.name}`, body: preview });
   sendJSON(res, 200, { ok: true });
 }
 
@@ -268,18 +372,30 @@ async function handleText(body, res) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://pcdrop');
   const remote = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-  if (!authorized(req)) {
-    log('rechazado', remote, req.method, url.pathname);
-    sendJSON(res, 401, { error: 'Código incorrecto' });
-    return;
-  }
+  const who = whoIs(req, remote);
   try {
+    // Public: lets a phone find this PC and ask to pair. Reveals only the PC's display name.
     if (req.method === 'GET' && url.pathname === '/hello') {
-      return sendJSON(res, 200, { name: NAME, lan: lanAddresses(), version: VERSION });
+      const info = { app: 'pcdrop', id: cfg.id, name: NAME, version: VERSION, paired: Boolean(who) };
+      if (who) info.hosts = addresses();
+      return sendJSON(res, 200, info);
     }
-    if (req.method === 'POST' && url.pathname === '/upload') return handleUpload(req, res, remote);
-    if (req.method === 'POST' && url.pathname === '/link') return readJSON(req, res, handleLink);
-    if (req.method === 'POST' && url.pathname === '/text') return readJSON(req, res, handleText);
+    if (req.method === 'POST' && url.pathname === '/pair/request') {
+      return readJSON(req, res, (body) => handlePairRequest(body, res, remote));
+    }
+    if (req.method === 'GET' && url.pathname === '/pair/status') return handlePairStatus(url, res, remote);
+
+    if (!who) {
+      log('rechazado', remote, req.method, url.pathname);
+      return sendJSON(res, 401, { error: 'Este iPhone no está emparejado con el PC' });
+    }
+    if (req.method === 'POST' && url.pathname === '/pair/decide') {
+      if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });
+      return readJSON(req, res, (body) => handlePairDecide(body, res));
+    }
+    if (req.method === 'POST' && url.pathname === '/upload') return handleUpload(req, res, remote, who);
+    if (req.method === 'POST' && url.pathname === '/link') return readJSON(req, res, (body) => handleLink(body, res, who));
+    if (req.method === 'POST' && url.pathname === '/text') return readJSON(req, res, (body) => handleText(body, res, who));
     sendJSON(res, 404, { error: 'No encontrado' });
   } catch (e) {
     log('error', e.stack || e.message);
@@ -304,5 +420,5 @@ for (const f of fs.readdirSync(SAVE_DIR)) {
 }
 
 server.listen(PORT, cfg.host || '0.0.0.0', () => {
-  log(`PC Drop ${VERSION} escuchando en :${PORT} como "${NAME}", guardando en ${SAVE_DIR}`);
+  log(`PC Drop ${VERSION} escuchando en :${PORT} como "${NAME}" (${cfg.devices.length} iPhone emparejados), guardando en ${SAVE_DIR}`);
 });

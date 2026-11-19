@@ -4,7 +4,13 @@ import UIKit
 @MainActor
 final class ShareModel: ObservableObject {
     enum Phase: Equatable {
-        case searching, ready, notFound, sending, done
+        case searching
+        case ready              // paired PC found: tap to send
+        case needsPairing       // PC found, this iPhone isn't paired yet: tap to pair
+        case pairing(String)    // waiting for Allow on the PC (shows the code)
+        case notFound
+        case sending
+        case done
         case failed(String)
     }
 
@@ -18,7 +24,7 @@ final class ShareModel: ObservableObject {
     var onFinish: (() -> Void)?
     var onCancel: (() -> Void)?
 
-    private var sendTask: Task<Void, Never>?
+    private var work: Task<Void, Never>?
     private let workDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("PCDrop-\(UUID().uuidString)", isDirectory: true)
 
@@ -34,30 +40,68 @@ final class ShareModel: ObservableObject {
     }
 
     func discover() {
+        work?.cancel()
         phase = .searching
         pc = nil
-        Task {
-            if let found = await PCClient.shared.discover() {
-                withAnimation(.spring()) {
-                    pc = found
-                    phase = .ready
+        work = Task {
+            let found = await PCClient.shared.discover()
+            if Task.isCancelled { return }
+            withAnimation(.spring()) {
+                pc = found
+                if let found {
+                    phase = found.paired ? .ready : .needsPairing
+                } else {
+                    phase = .notFound
                 }
-            } else {
-                phase = .notFound
             }
         }
     }
 
-    var canSend: Bool {
-        pc != nil && itemsLoaded && !items.isEmpty && phase == .ready
+    var canTap: Bool {
+        guard pc != nil, itemsLoaded, !items.isEmpty else { return false }
+        return phase == .ready || phase == .needsPairing
     }
 
-    func send() {
-        guard canSend, let pc else { return }
+    func tap() {
+        guard canTap else { return }
+        if phase == .ready {
+            send()
+        } else {
+            pair()
+        }
+    }
+
+    private func pair() {
+        guard let pc else { return }
+        work = Task {
+            do {
+                let ticket = try await PCClient.shared.requestPairing(with: pc)
+                phase = .pairing(ticket.code)
+                switch try await PCClient.shared.waitForApproval(ticket, at: pc) {
+                case .approved(let pairing):
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    self.pc = FoundPC(id: pairing.pcID, name: pairing.name, host: pc.host,
+                                      hosts: pairing.hosts, token: pairing.token)
+                    phase = .ready
+                    send()
+                case .denied:
+                    fail("El PC ha rechazado el emparejamiento.")
+                case .expired:
+                    fail("No se aceptó a tiempo. Vuelve a intentarlo.")
+                }
+            } catch {
+                if Task.isCancelled { return }
+                fail("No se pudo emparejar: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func send() {
+        guard let pc, pc.paired else { return }
         phase = .sending
         progress = 0
         let items = self.items
-        sendTask = Task {
+        work = Task {
             do {
                 try await PCClient.shared.send(items, to: pc) { [weak self] value in
                     Task { @MainActor in
@@ -72,16 +116,20 @@ final class ShareModel: ObservableObject {
                 finish()
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
-                phase = .failed(error.localizedDescription)
+                fail("No se pudo enviar: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func fail(_ message: String) {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        phase = .failed(message)
     }
 
     func retry() { discover() }
 
     func cancel() {
-        sendTask?.cancel()
+        work?.cancel()
         cleanup()
         onCancel?()
     }
@@ -97,6 +145,16 @@ final class ShareModel: ObservableObject {
 
     // MARK: - Texts
 
+    var isBusy: Bool {
+        if case .pairing = phase { return true }
+        return phase == .searching
+    }
+
+    var pairingCode: String? {
+        if case .pairing(let code) = phase { return code }
+        return nil
+    }
+
     var isError: Bool {
         if case .failed = phase { return true }
         return phase == .notFound
@@ -107,17 +165,21 @@ final class ShareModel: ObservableObject {
         case .searching:
             return "Buscando tu PC…"
         case .notFound:
-            return "No lo encuentro. Activa Tailscale o conéctate a la Wi‑Fi de casa."
+            return "No encuentro tu PC. Conéctate a la misma Wi‑Fi que el PC (o activa Tailscale si ya lo emparejaste)."
         case .ready:
             if !itemsLoaded { return "Preparando…" }
             if items.isEmpty { return "No hay nada que se pueda enviar" }
             return "\(pc?.route ?? "") · Toca para enviar"
+        case .needsPairing:
+            return "Toca para emparejar este iPhone con el PC"
+        case .pairing:
+            return "Acepta en el PC si ves este mismo código"
         case .sending:
             return "Enviando… \(Int(progress * 100)) %"
         case .done:
             return "Enviado"
         case .failed(let message):
-            return "No se pudo enviar: \(message)"
+            return message
         }
     }
 

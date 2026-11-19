@@ -4,14 +4,13 @@ import Foundation
 final class PCClient {
     static let shared = PCClient()
 
-    private let cacheKey = "pcdrop.lanHosts"
     private let probeSession: URLSession
     private let transferSession: URLSession
 
     private init() {
         let quick = URLSessionConfiguration.ephemeral
-        quick.timeoutIntervalForRequest = 2.5
-        quick.timeoutIntervalForResource = 4
+        quick.timeoutIntervalForRequest = 1.5
+        quick.timeoutIntervalForResource = 3
         quick.waitsForConnectivity = false
         probeSession = URLSession(configuration: quick)
 
@@ -21,21 +20,30 @@ final class PCClient {
         transferSession = URLSession(configuration: transfer)
     }
 
-    /// Tailscale + LAN addresses baked in at build time, plus LAN addresses the PC reported last time.
-    var candidateHosts: [String] {
-        var hosts = PCDropConfig.hosts
-        for host in UserDefaults.standard.stringArray(forKey: cacheKey) ?? [] where !hosts.contains(host) {
-            hosts.append(host)
+    // MARK: - Discovery
+
+    /// Finds the PC: first at the addresses learned when pairing (Tailscale works away from home),
+    /// otherwise by asking around the Wi‑Fi.
+    func discover() async -> FoundPC? {
+        let pairing = PairingStore.load()
+        if let pairing, let pc = await firstAnswer(pairing.hosts, token: pairing.token) {
+            PairingStore.refresh(from: pc)
+            return pc
         }
-        return hosts
+        let nearby = await scanWiFi()
+        if let pairing, let known = nearby.first(where: { $0.id == pairing.pcID }),
+           let pc = await hello(known.host, token: pairing.token) {
+            PairingStore.refresh(from: pc)
+            return pc
+        }
+        return nearby.first
     }
 
-    /// Tries every known address at once and returns the first PC that answers.
-    func discover() async -> FoundPC? {
-        let hosts = candidateHosts
-        let found = await withTaskGroup(of: FoundPC?.self, returning: FoundPC?.self) { group in
+    private func firstAnswer(_ hosts: [String], token: String?) async -> FoundPC? {
+        guard !hosts.isEmpty else { return nil }
+        return await withTaskGroup(of: FoundPC?.self, returning: FoundPC?.self) { group in
             for host in hosts {
-                group.addTask { await self.probe(host) }
+                group.addTask { await self.hello(host, token: token) }
             }
             for await result in group {
                 if let result {
@@ -45,25 +53,112 @@ final class PCClient {
             }
             return nil
         }
-        if let lan = found?.info.lan, !lan.isEmpty {
-            UserDefaults.standard.set(lan, forKey: cacheKey)
-        }
-        return found
     }
 
-    private func probe(_ host: String) async -> FoundPC? {
+    /// Asks every address of the phone's Wi‑Fi subnet whether it runs PC Drop (takes about a second).
+    private func scanWiFi() async -> [FoundPC] {
+        let hosts = LocalNetwork.wifiSubnetHosts()
+        guard !hosts.isEmpty else { return [] }
+        return await withTaskGroup(of: FoundPC?.self, returning: [FoundPC].self) { group in
+            for host in hosts {
+                group.addTask { await self.hello(host, token: nil) }
+            }
+            var found: [FoundPC] = []
+            for await result in group {
+                if let result { found.append(result) }
+            }
+            return found
+        }
+    }
+
+    private func hello(_ host: String, token: String?) async -> FoundPC? {
         guard let url = URL(string: "http://\(host):\(PCDropConfig.port)/hello") else { return nil }
         var request = URLRequest(url: url)
-        request.setValue("Bearer \(PCDropConfig.token)", forHTTPHeaderField: "Authorization")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         do {
             let (data, response) = try await probeSession.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            let info = try JSONDecoder().decode(PCInfo.self, from: data)
-            return FoundPC(host: host, info: info)
+            let info = try JSONDecoder().decode(HelloInfo.self, from: data)
+            guard info.app == "pcdrop", let id = info.id else { return nil }
+            return FoundPC(id: id, name: info.name, host: host, hosts: info.hosts ?? [],
+                           token: info.paired == true ? token : nil)
         } catch {
             return nil
         }
     }
+
+    // MARK: - Pairing
+
+    struct PairTicket: Decodable {
+        let id: String
+        let code: String
+    }
+
+    enum PairResult {
+        case approved(Pairing)
+        case denied
+        case expired
+    }
+
+    private struct PairStatus: Decodable {
+        struct PC: Decodable {
+            let id: String
+            let name: String
+        }
+        let status: String
+        let token: String?
+        let pc: PC?
+        let hosts: [String]?
+    }
+
+    /// Asks the PC to pair. It shows a notification with the same code and Allow / Deny.
+    func requestPairing(with pc: FoundPC) async throws -> PairTicket {
+        var request = URLRequest(url: pc.baseURL.appendingPathComponent("pair/request"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["device": "iPhone"])
+        let (data, response) = try await transferSession.data(for: request)
+        try check(response, data)
+        return try JSONDecoder().decode(PairTicket.self, from: data)
+    }
+
+    /// Waits for the answer on the PC and stores the pairing when approved.
+    func waitForApproval(_ ticket: PairTicket, at pc: FoundPC) async throws -> PairResult {
+        var components = URLComponents(url: pc.baseURL.appendingPathComponent("pair/status"),
+                                       resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "id", value: ticket.id)]
+        let url = components.url!
+        let deadline = Date().addingTimeInterval(130)
+
+        while Date() < deadline {
+            try Task.checkCancellation()
+            if let result = try? await probeSession.data(from: url),
+               let status = try? JSONDecoder().decode(PairStatus.self, from: result.0) {
+                switch status.status {
+                case "approved":
+                    guard let token = status.token else { return .denied }
+                    var hosts = status.hosts ?? []
+                    if !hosts.contains(pc.host) { hosts.insert(pc.host, at: 0) }
+                    let pairing = Pairing(pcID: status.pc?.id ?? pc.id, name: status.pc?.name ?? pc.name,
+                                          token: token, hosts: hosts)
+                    PairingStore.save(pairing)
+                    return .approved(pairing)
+                case "denied":
+                    return .denied
+                case "expired", "unknown":
+                    return .expired
+                default:
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return .expired
+    }
+
+    // MARK: - Sending
 
     /// Sends everything, reporting overall progress (0...1) based on bytes.
     func send(_ items: [SharePayload], to pc: FoundPC, progress: @escaping (Double) -> Void) async throws {
@@ -120,7 +215,9 @@ final class PCClient {
     private func makeRequest(_ pc: FoundPC, path: String) -> URLRequest {
         var request = URLRequest(url: pc.baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
-        request.setValue("Bearer \(PCDropConfig.token)", forHTTPHeaderField: "Authorization")
+        if let token = pc.token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         return request
     }
 

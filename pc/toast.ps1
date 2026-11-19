@@ -12,6 +12,7 @@ function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
 
 $launch = ''
 if ($d.launch) { $launch = " activationType=`"protocol`" launch=`"$(Esc $d.launch)`"" }
+if ($d.scenario) { $launch += " scenario=`"$(Esc $d.scenario)`"" }
 
 $actions = ''
 if ($d.actions) {

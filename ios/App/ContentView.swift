@@ -46,6 +46,7 @@ struct ContentView: View {
                     StepRow(number: 1, text: "Abre una foto, un vídeo, un archivo o una web.")
                     StepRow(number: 2, text: "Toca Compartir.")
                     StepRow(number: 3, text: "Elige PC Drop en la fila de apps y toca tu PC.")
+                    StepRow(number: 4, text: "Solo la primera vez: en el PC sale un aviso con un código. Si coincide con el del iPhone, dale a Permitir.")
                     Text("¿No aparece? Desliza la fila de apps hasta el final, toca «Más» y añade PC Drop a favoritos para tenerlo siempre a mano.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -77,7 +78,7 @@ struct ContentView: View {
     private var title: String {
         switch status {
         case .checking: return "Buscando tu PC…"
-        case .found(let pc): return pc.info.name
+        case .found(let pc): return pc.name
         case .notFound: return "PC no encontrado"
         }
     }
@@ -87,9 +88,9 @@ struct ContentView: View {
         case .checking:
             return " "
         case .found(let pc):
-            return "Conectado por \(pc.route). Listo para recibir."
+            return "Encontrado por \(pc.route). La primera vez que le envíes algo, acepta el emparejamiento en el PC."
         case .notFound:
-            return "Comprueba que el PC está encendido y que tienes Tailscale activado o estás en la Wi‑Fi de casa."
+            return "No encuentro ningún PC con PC Drop. Conéctate a la misma Wi‑Fi que el PC y revisa que esté permitido Ajustes › PC Drop › Red local."
         }
     }
 

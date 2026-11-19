@@ -41,19 +41,26 @@ struct ShareView: View {
     private var device: some View {
         VStack(spacing: 12) {
             ZStack {
-                if model.phase == .searching {
+                if model.isBusy {
                     RadarPulse()
                 }
-                Button(action: model.send) {
+                Button(action: model.tap) {
                     PCAvatar(progress: showsRing ? model.progress : nil,
                              done: model.phase == .done,
                              dimmed: model.pc == nil)
                 }
                 .buttonStyle(.plain)
-                .disabled(!model.canSend)
+                .disabled(!model.canTap)
             }
-            Text(model.pc?.info.name ?? "Tu PC")
+            Text(model.pc?.name ?? "Tu PC")
                 .font(.headline)
+            if let code = model.pairingCode {
+                Text(code)
+                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .kerning(6)
+                    .padding(.vertical, 4)
+            }
             Text(model.statusText)
                 .font(.subheadline)
                 .foregroundColor(model.isError ? .red : .secondary)
