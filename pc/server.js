@@ -9,7 +9,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { pipeline } = require('stream');
+const { pipeline, Transform } = require('stream');
 
 const ROOT = __dirname;
 const CONFIG_PATH = path.join(ROOT, 'config.json');
@@ -184,16 +184,25 @@ function startNotifier() {
   });
 }
 
+// Live updates (progress, a file of the batch finished). Dropped if the notifier isn't running.
+function sendToNotifier(msg) {
+  if (!notifier || notifier.exitCode !== null) return false;
+  try {
+    notifier.stdin.write(JSON.stringify(msg) + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Final card ("done" for a transfer, "show" for links/text/pairing), with a Windows toast as fallback.
 function notify(card, fallbackToast) {
   if (cfg.noToasts) return log('aviso (silenciado):', card.title, '|', card.subtitle);
-  if (!notifier || notifier.exitCode !== null) return toast(fallbackToast);
-  const id = crypto.randomBytes(4).toString('hex');
-  fallbacks.set(id, fallbackToast);
-  setTimeout(() => fallbacks.delete(id), 15_000);
-  try {
-    notifier.stdin.write(JSON.stringify({ id, ...card }) + '\n');
-  } catch {
-    fallbacks.delete(id);
+  const fb = crypto.randomBytes(4).toString('hex');
+  fallbacks.set(fb, fallbackToast);
+  setTimeout(() => fallbacks.delete(fb), 15_000);
+  if (!sendToNotifier({ op: 'show', id: crypto.randomBytes(4).toString('hex'), ...card, fb })) {
+    fallbacks.delete(fb);
     toast(fallbackToast);
   }
 }
@@ -250,12 +259,13 @@ function flush(id) {
   clearTimeout(b.timer);
   const names = b.files.map((f) => path.basename(f));
   const kinds = b.files.map(kindOf);
-  const firstPhoto = b.files.find((f) => kindOf(f) === 'photo');
+  const images = b.files.filter((f) => kindOf(f) === 'photo').slice(0, 3);
+  const base = { op: 'done', id, source: b.from, folder: SAVE_DIR, images };
   if (names.length === 1) {
     const f = encodeURIComponent(names[0]);
     const titles = { photo: 'Foto recibida', video: 'Vídeo recibido', file: 'Archivo recibido' };
     notify(
-      { kind: kinds[0], title: titles[kinds[0]], subtitle: names[0], source: b.from, path: b.files[0], image: firstPhoto },
+      { ...base, kind: kinds[0], title: titles[kinds[0]], subtitle: names[0], path: b.files[0] },
       {
         title: `Recibido desde ${b.from}`,
         body: names[0],
@@ -272,10 +282,11 @@ function flush(id) {
     const shown = names.slice(0, 2).join(', ');
     const list = rest > 0 ? `${shown} y ${rest} más` : shown;
     let title = `${n} archivos recibidos`;
-    if (kinds.every((k) => k === 'photo')) title = `${n} fotos recibidas`;
-    else if (kinds.every((k) => k === 'video')) title = `${n} vídeos recibidos`;
+    let kind = 'files';
+    if (kinds.every((k) => k === 'photo')) [title, kind] = [`${n} fotos recibidas`, 'photos'];
+    else if (kinds.every((k) => k === 'video')) [title, kind] = [`${n} vídeos recibidos`, 'videos'];
     notify(
-      { kind: 'files', title, subtitle: list, source: b.from, folder: SAVE_DIR, image: firstPhoto, count: n },
+      { ...base, kind, title, subtitle: list, count: n },
       {
         title: `${n} archivos recibidos desde ${b.from}`,
         body: list,
@@ -369,16 +380,39 @@ function handlePairDecide(body, res) {
 
 function handleUpload(req, res, remote, who) {
   const name = safeName(req.headers['x-filename']);
-  const total = parseInt(req.headers['x-total'], 10) || 1;
-  const batch = String(req.headers['x-batch'] || '').slice(0, 64);
+  const total = Math.max(1, parseInt(req.headers['x-total'], 10) || 1);
+  const index = Math.min(total - 1, Math.max(0, parseInt(req.headers['x-index'], 10) || 0));
+  const batch = String(req.headers['x-batch'] || crypto.randomBytes(4).toString('hex')).slice(0, 64);
+  const length = parseInt(req.headers['content-length'], 10) || 0;
+  const kind = kindOf(name);
   const tmp = path.join(SAVE_DIR, `.pcdrop-${crypto.randomBytes(6).toString('hex')}.part`);
   const started = Date.now();
 
-  pipeline(req, fs.createWriteStream(tmp), (err) => {
+  // Live progress for the card on screen (whole batch: finished files + this one).
+  let received = 0;
+  let lastReport = 0;
+  const report = (force) => {
+    const now = Date.now();
+    if (!force && now - lastReport < 120) return;
+    lastReport = now;
+    const part = length ? Math.min(1, received / length) : 0;
+    sendToNotifier({ op: 'progress', id: batch, kind, name, index, count: total, fraction: (index + part) / total, source: who.name });
+  };
+  const counter = new Transform({
+    transform(chunk, _encoding, done) {
+      received += chunk.length;
+      report(false);
+      done(null, chunk);
+    },
+  });
+  if (!cfg.noToasts) report(true);
+
+  pipeline(req, counter, fs.createWriteStream(tmp), (err) => {
     if (err) {
       fs.rm(tmp, { force: true }, () => {});
       log('subida interrumpida', name, err.message);
       sendJSON(res, 400, { error: 'Transferencia interrumpida' });
+      uploadFailed(batch, name);
       return;
     }
     try {
@@ -388,13 +422,22 @@ function handleUpload(req, res, remote, who) {
       const secs = ((Date.now() - started) / 1000).toFixed(1);
       log('recibido', path.basename(dest), `${(size / 1048576).toFixed(1)}MB`, `${secs}s`, 'de', who.name, remote);
       sendJSON(res, 200, { saved: path.basename(dest), size });
+      sendToNotifier({ op: 'file', id: batch, kind, path: dest });
       noteReceived(batch, total, dest, who.name);
     } catch (e) {
       fs.rm(tmp, { force: true }, () => {});
       log('no se pudo guardar', name, e.message);
       sendJSON(res, 500, { error: 'No se pudo guardar el archivo en el PC' });
+      uploadFailed(batch, name);
     }
   });
+}
+
+// The phone stops a share at the first error: show what did arrive, or say it failed.
+function uploadFailed(batchId, name) {
+  const b = batches.get(batchId);
+  if (b && b.files.length) return flush(batchId);
+  sendToNotifier({ op: 'fail', id: batchId, title: 'Transferencia interrumpida', subtitle: name });
 }
 
 function readJSON(req, res, fn) {
