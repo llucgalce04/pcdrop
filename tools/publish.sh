@@ -18,8 +18,10 @@ DIST="$ROOT/dist"
 GH_TOKEN=$(printf "protocol=https\nhost=github.com\n\n" | GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git credential fill 2>/dev/null | sed -n 's/^password=//p')
 export GH_TOKEN
 
-RUN=$("$GH" run list -R "$REPO" --workflow build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-[ -n "$RUN" ] || { echo "No hay ninguna compilación correcta"; exit 1; }
+# The build of the commit we are on (not just "the latest green one", which can lag behind).
+HEAD_SHA=$(git -C "$ROOT" rev-parse HEAD)
+RUN=$("$GH" run list -R "$REPO" --workflow build.yml --commit "$HEAD_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+[ -n "$RUN" ] || { echo "La compilación de ${HEAD_SHA:0:7} aún no ha terminado bien"; exit 1; }
 echo "Compilación $RUN"
 
 rm -rf "$DIST" && mkdir -p "$DIST"
