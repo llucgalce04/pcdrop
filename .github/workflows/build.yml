@@ -1,0 +1,69 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Write Secrets.swift
+        env:
+          PCDROP_TOKEN: ${{ secrets.PCDROP_TOKEN }}
+          PCDROP_HOSTS: ${{ secrets.PCDROP_HOSTS }}
+        run: |
+          if [ -z "$PCDROP_TOKEN" ] || [ -z "$PCDROP_HOSTS" ]; then
+            echo "Faltan los secrets PCDROP_TOKEN / PCDROP_HOSTS"; exit 1
+          fi
+          hosts=$(echo "$PCDROP_HOSTS" | tr -d ' ' | awk -F',' '{for(i=1;i<=NF;i++){printf "%s\"%s\"", (i>1?", ":""), $i}}')
+          {
+            echo "enum Secrets {"
+            echo "    static let token = \"$PCDROP_TOKEN\""
+            echo "    static let hosts: [String] = [$hosts]"
+            echo "}"
+          } > ios/Shared/Secrets.swift
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild -project PCDrop.xcodeproj -scheme PCDrop -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+          grep -E "warning:.*\.swift" build.log | sort -u | head -40 || true
+          grep "BUILD SUCCEEDED" build.log
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          rm -rf Payload && mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PCDrop.app Payload/
+          ls Payload/PCDrop.app/PlugIns
+          zip -qry PCDrop.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCDrop-ipa
+          path: ios/PCDrop.ipa
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: ios/build.log

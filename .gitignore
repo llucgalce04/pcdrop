@@ -1,0 +1,14 @@
+# Secrets (token lives only on the PC and in GitHub secrets)
+pc/config.json
+ios/Shared/Secrets.swift
+
+# Logs
+pc/*.log
+pc/*.log.old
+
+# Build output
+ios/PCDrop.xcodeproj/
+ios/build/
+ios/Payload/
+*.ipa
+dist/
