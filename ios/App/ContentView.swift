@@ -1,110 +1,164 @@
 import SwiftUI
 
 struct ContentView: View {
-    private enum Status {
-        case checking
-        case found(FoundPC)
-        case notFound
-    }
-
-    @State private var status: Status = .checking
+    @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 28) {
-                VStack(spacing: 12) {
-                    ZStack {
-                        if isChecking {
-                            RadarPulse(size: 110)
-                        }
-                        PCAvatar(dimmed: !isFound, size: 110)
-                    }
-                    .padding(.top, 36)
-
-                    Text(title)
-                        .font(.title2.bold())
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button {
-                        Task { await check() }
-                    } label: {
-                        Label("Probar conexión", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isChecking)
-                    .padding(.top, 6)
-                }
-                .padding(.horizontal, 8)
-
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Cómo enviar")
-                        .font(.headline)
-                    StepRow(number: 1, text: "Abre una foto, un vídeo, un archivo o una web.")
-                    StepRow(number: 2, text: "Toca Compartir.")
-                    StepRow(number: 3, text: "Elige PC Drop en la fila de apps y toca tu PC.")
-                    StepRow(number: 4, text: "Solo la primera vez: en el PC sale un aviso con un código. Si coincide con el del iPhone, dale a Permitir.")
-                    Text("¿No aparece? Desliza la fila de apps hasta el final, toca «Más» y añade PC Drop a favoritos para tenerlo siempre a mano.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(UIColor.secondarySystemGroupedBackground))
-                )
+            VStack(spacing: 22) {
+                device
+                inbox
+                howTo
             }
             .padding(20)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-        .task { await check() }
-    }
-
-    private var isChecking: Bool {
-        if case .checking = status { return true }
-        return false
-    }
-
-    private var isFound: Bool {
-        if case .found = status { return true }
-        return false
-    }
-
-    private var title: String {
-        switch status {
-        case .checking: return "Buscando tu PC…"
-        case .found(let pc): return pc.name
-        case .notFound: return "PC no encontrado"
-        }
-    }
-
-    private var subtitle: String {
-        switch status {
-        case .checking:
-            return " "
-        case .found(let pc):
-            return "Encontrado por \(pc.route). La primera vez que le envíes algo, acepta el emparejamiento en el PC."
-        case .notFound:
-            return "No encuentro ningún PC con PC Drop. Conéctate a la misma Wi‑Fi que el PC y revisa que esté permitido Ajustes › PC Drop › Red local."
-        }
-    }
-
-    @MainActor
-    private func check() async {
-        withAnimation { status = .checking }
-        let found = await PCClient.shared.discover()
-        withAnimation(.spring()) {
-            if let found {
-                status = .found(found)
-            } else {
-                status = .notFound
+        .onAppear { model.activate() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                model.activate()
+            } else if phase == .background {
+                model.deactivate()
             }
         }
+    }
+
+    // MARK: - PC
+
+    private var device: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                if model.isBusy {
+                    RadarPulse(size: 110)
+                }
+                PCAvatar(progress: model.ringProgress, dimmed: model.pc == nil, size: 110)
+            }
+            .padding(.top, 28)
+
+            Text(model.title)
+                .font(.title2.bold())
+            if let code = model.pairingCode {
+                Text(code)
+                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .kerning(6)
+            }
+            Text(model.subtitle)
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            action
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder private var action: some View {
+        switch model.status {
+        case .unpaired:
+            Button(action: model.pair) {
+                Label("Emparejar este iPhone", systemImage: "link")
+            }
+            .buttonStyle(.borderedProminent)
+        case .notFound, .failed:
+            Button(action: model.refresh) {
+                Label("Reintentar", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+        default:
+            EmptyView()
+        }
+    }
+
+    // MARK: - What arrived from the PC
+
+    @ViewBuilder private var inbox: some View {
+        switch model.inbox {
+        case .idle:
+            EmptyView()
+        case .receiving(let index, let total, let fraction):
+            Panel {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(total > 1 ? "Recibiendo \(index + 1) de \(total)…" : "Recibiendo del PC…",
+                          systemImage: "arrow.down.circle")
+                        .font(.headline)
+                    ProgressView(value: fraction)
+                }
+            }
+        case .saved(let photos, let files):
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label(savedText(photos: photos, files: files), systemImage: "checkmark.circle.fill")
+                        .font(.headline)
+                        .foregroundColor(photos + files > 0 ? .green : .red)
+                    HStack(spacing: 10) {
+                        if photos > 0 {
+                            Button(action: model.openPhotos) {
+                                Label("Abrir Fotos", systemImage: "photo.on.rectangle")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if files > 0 {
+                            Button(action: model.openFiles) {
+                                Label("Ver en Archivos", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+        case .failed(let message):
+            Panel {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                    .foregroundColor(.red)
+            }
+        }
+    }
+
+    private func savedText(photos: Int, files: Int) -> String {
+        var parts: [String] = []
+        if photos > 0 { parts.append(photos == 1 ? "1 guardado en Fotos" : "\(photos) guardados en Fotos") }
+        if files > 0 { parts.append(files == 1 ? "1 en Archivos" : "\(files) en Archivos") }
+        return parts.isEmpty ? "No se pudo guardar nada" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - How to
+
+    private var howTo: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Del iPhone al PC")
+                    .font(.headline)
+                StepRow(number: 1, text: "En una foto, vídeo, archivo o web, toca Compartir.")
+                StepRow(number: 2, text: "Elige PC Drop y toca tu PC.")
+                Divider().padding(.vertical, 2)
+                Text("Del PC al iPhone")
+                    .font(.headline)
+                StepRow(number: 1, text: "En el PC: clic derecho › Mostrar más opciones › Enviar a › iPhone (PC Drop).")
+                StepRow(number: 2, text: "Abre esta app: se descarga sola. Fotos y vídeos van a Fotos; el resto a Archivos › En mi iPhone › PC Drop.")
+                Text("La primera vez, tanto aquí como en Compartir, el PC te pedirá permitir el emparejamiento con un código.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+private struct Panel<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground))
+            )
     }
 }
 

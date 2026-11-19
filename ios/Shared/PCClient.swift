@@ -158,6 +158,40 @@ final class PCClient {
         return .expired
     }
 
+    // MARK: - Receiving from the PC
+
+    /// What the PC has queued for this iPhone ("Enviar a › iPhone (PC Drop)"), if anything.
+    func outbox(at pc: FoundPC) async -> OutboxBatch? {
+        guard let token = pc.token else { return nil }
+        var request = URLRequest(url: pc.baseURL.appendingPathComponent("outbox"))
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let result = try? await probeSession.data(for: request),
+              (result.1 as? HTTPURLResponse)?.statusCode == 200,
+              let batch = try? JSONDecoder().decode(OutboxBatch.self, from: result.0),
+              batch.batch != nil, !batch.items.isEmpty else { return nil }
+        return batch
+    }
+
+    func download(_ item: OutboxItem, batch: String, from pc: FoundPC, to destination: URL,
+                  progress: @escaping (Int64) -> Void) async throws {
+        var components = URLComponents(url: pc.baseURL.appendingPathComponent("outbox/file"),
+                                       resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "batch", value: batch), URLQueryItem(name: "id", value: item.id)]
+        var request = URLRequest(url: components.url!)
+        if let token = pc.token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        try await FileDownload(destination: destination, onProgress: progress).run(request)
+    }
+
+    /// Tells the PC it can show "Enviado al iPhone" and forget the batch.
+    func acknowledge(batch: String, photos: Int, files: Int, at pc: FoundPC) async {
+        var request = makeRequest(pc, path: "outbox/ack")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["batch": batch, "photos": photos, "files": files])
+        _ = try? await transferSession.data(for: request)
+    }
+
     // MARK: - Sending
 
     /// Sends everything, reporting overall progress (0...1) based on bytes.
@@ -233,6 +267,59 @@ final class PCClient {
     private static func headerSafe(_ name: String) -> String {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")
         return name.addingPercentEncoding(withAllowedCharacters: allowed) ?? "archivo"
+    }
+}
+
+/// One file download with progress, moved to `destination` when complete.
+private final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let onProgress: (Int64) -> Void
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var failure: Error?
+
+    init(destination: URL, onProgress: @escaping (Int64) -> Void) {
+        self.destination = destination
+        self.onProgress = onProgress
+    }
+
+    func run(_ request: URLRequest) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 6 * 60 * 60
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            self.continuation = continuation
+            session.downloadTask(with: request).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            failure = PCDropError.http(code, "")
+            return
+        }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: location, to: destination)
+        } catch {
+            failure = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error ?? failure {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+        continuation = nil
     }
 }
 

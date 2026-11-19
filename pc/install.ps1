@@ -25,6 +25,9 @@ if (-not (Test-Path $configPath)) {
 # 1b. Overlay notifier (top-left cards), compiled with the C# compiler built into Windows
 & (Join-Path $here 'build-notifier.ps1')
 
+# 1c. Explorer: Enviar a > iPhone (PC Drop)
+& (Join-Path $here 'install-sendto.ps1')
+
 # 2. Notification identity ("PC Drop" with its icon in toasts and in Settings > Notifications)
 $aumid = 'HKCU:\Software\Classes\AppUserModelId\LlucG.PCDrop'
 New-Item -Path $aumid -Force | Out-Null

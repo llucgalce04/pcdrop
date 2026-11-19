@@ -60,6 +60,20 @@ enum PairingStore {
     }
 }
 
+/// Files the PC queued for this iPhone.
+struct OutboxItem: Decodable, Equatable {
+    let id: String
+    let name: String
+    let size: Int64
+    let kind: String // photo | video | file
+}
+
+struct OutboxBatch: Decodable {
+    let batch: String?
+    let from: String?
+    let items: [OutboxItem]
+}
+
 struct SharedFile {
     enum Kind { case photo, video, other }
 

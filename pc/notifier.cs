@@ -208,6 +208,7 @@ namespace PCDrop
         public event Action Gone;
         public bool Leaving { get; private set; }
         public bool Finished { get; private set; }
+        public bool ClosedByUser { get; private set; }
 
         const double CardWidth = 360;
         const double Chrome = 28;          // padding + border around the content
@@ -348,7 +349,7 @@ namespace PCDrop
                 if (Finished) Wait(TimeSpan.FromSeconds(2));
             };
             MouseLeftButtonUp += (s, e) => { if (!Finished) return; Open(); Dismiss(true); };
-            MouseRightButtonUp += (s, e) => { Reveal(); Dismiss(true); };
+            MouseRightButtonUp += (s, e) => { Reveal(); if (Finished) Dismiss(true); };
         }
 
         // ---------- Building blocks ----------
@@ -486,7 +487,7 @@ namespace PCDrop
             close.Margin = new Thickness(0, 7, 8, 0);
             close.Opacity = 0;
             close.Child = Glyph("", 9, p.Secondary);
-            close.MouseLeftButtonUp += (s, e) => { e.Handled = true; Dismiss(true); };
+            close.MouseLeftButtonUp += (s, e) => { e.Handled = true; ClosedByUser = true; Dismiss(true); };
         }
 
         // ---------- Picture area ----------
@@ -723,7 +724,13 @@ namespace PCDrop
             if (m.Kind == "photo" || m.Kind == "video") EnsurePreview(info.Count);
             double f = Math.Max(0, Math.Min(1, m.Fraction));
             string pct = ((int)Math.Round(f * 100)).ToString() + " %";
-            if (info.Count > 1)
+            if (m.Title.Length > 0)
+            {
+                // The server wrote the texts itself (e.g. sending to the iPhone).
+                title.Text = m.Title;
+                subtitle.Text = m.Subtitle;
+            }
+            else if (info.Count > 1)
             {
                 title.Text = "Recibiendo " + info.Count + (allPhotos ? " fotos…" : allVideos ? " vídeos…" : " archivos…");
                 subtitle.Text = (m.Index + 1) + " de " + info.Count + " · " + pct;
@@ -986,7 +993,11 @@ namespace PCDrop
                 stack.Children.Remove(card);
                 Card current;
                 if (id.Length > 0 && cards.TryGetValue(id, out current) && current == card) cards.Remove(id);
-                if (!card.Finished && id.Length > 0) closedEarly.Add(id);
+                if (!card.Finished && id.Length > 0)
+                {
+                    closedEarly.Add(id);
+                    if (card.ClosedByUser) output.WriteLine("CLOSED " + id); // e.g. cancels a send to the iPhone
+                }
                 if (stack.Children.Count == 0) Hide();
             };
             if (id.Length > 0) cards[id] = card;

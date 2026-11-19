@@ -15,3 +15,4 @@ dist/
 
 # Built locally from pc/notifier.cs (pc/build-notifier.ps1)
 pc/notifier.exe
+pc/icon.ico

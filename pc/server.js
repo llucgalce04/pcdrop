@@ -166,8 +166,14 @@ function startNotifier() {
     buffer += d.toString('utf8');
     let nl;
     while ((nl = buffer.indexOf('\n')) >= 0) {
-      const m = /^SKIP (\S+)/.exec(buffer.slice(0, nl).trim());
+      const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
+      const closed = /^CLOSED (\S+)/.exec(line);
+      if (closed && outbox.has(closed[1])) {
+        outbox.delete(closed[1]);
+        log('envío al iPhone cancelado desde la tarjeta');
+      }
+      const m = /^SKIP (\S+)/.exec(line);
       if (m && fallbacks.has(m[1])) {
         log('aviso: pantalla completa delante, uso notificación de Windows');
         toast(fallbacks.get(m[1]));
@@ -527,6 +533,145 @@ async function handleText(body, res, who) {
   sendJSON(res, 200, { ok: true });
 }
 
+// ---------- PC → iPhone (outbox) ----------
+// Explorer's "Enviar a › iPhone (PC Drop)" runs send.js, which queues files here. iOS doesn't let
+// an app receive in the background, so the PC Drop app collects them as soon as it is opened.
+
+const OUTBOX_TTL_MS = 15 * 60_000;
+const outbox = new Map(); // id -> { id, created, started, items: [{ id, path, name, size, kind }] }
+
+function outboxKind(b) {
+  if (b.items.length === 1) return b.items[0].kind;
+  if (b.items.every((i) => i.kind === 'photo')) return 'photos';
+  if (b.items.every((i) => i.kind === 'video')) return 'videos';
+  return 'files';
+}
+
+// Kind of a live (progress) card: decides whether it shows a picture area.
+function outboxCardKind(b) {
+  const k = outboxKind(b);
+  return k === 'photos' ? 'photo' : k === 'videos' ? 'video' : k === 'files' ? 'file' : k;
+}
+
+function outboxCard(b, extra) {
+  const n = b.items.length;
+  sendToNotifier({
+    op: 'progress', id: b.id, kind: outboxCardKind(b), count: n, index: 0, fraction: 0, source: 'para el iPhone',
+    title: n === 1 ? 'Listo para tu iPhone' : `${n} archivos listos para tu iPhone`,
+    subtitle: 'Abre PC Drop en el iPhone para recibir',
+    ...extra,
+  });
+}
+
+function outboxAdd(body, res) {
+  const items = [];
+  for (const p of Array.isArray(body.paths) ? body.paths.map(String) : []) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile()) items.push({ id: crypto.randomBytes(6).toString('hex'), path: p, name: path.basename(p), size: st.size, kind: kindOf(p) });
+    } catch {
+      // vanished or unreadable: skip it
+    }
+  }
+  if (!items.length) return sendJSON(res, 400, { error: 'Nada que enviar (solo archivos, no carpetas)' });
+
+  // Explorer may call us once per selected file: files queued within 2 s go together.
+  let b = [...outbox.values()].find((x) => !x.started && Date.now() - x.created < 2000);
+  if (!b) {
+    b = { id: 'out-' + crypto.randomBytes(5).toString('hex'), created: Date.now(), started: false, items: [] };
+    outbox.set(b.id, b);
+  }
+  b.items.push(...items);
+  log('para el iPhone:', items.map((i) => i.name).join(', '));
+  outboxCard(b);
+  for (const it of items) {
+    if (it.kind === 'file') continue;
+    previewOf(it.path).then((thumb) => sendToNotifier({ op: 'file', id: b.id, kind: it.kind, path: it.path, thumb }));
+  }
+  sendJSON(res, 200, { ok: true, batch: b.id, count: b.items.length });
+}
+
+function handleOutboxList(res) {
+  const b = [...outbox.values()].sort((x, y) => x.created - y.created)[0];
+  if (!b) return sendJSON(res, 200, { batch: null, items: [] });
+  sendJSON(res, 200, {
+    batch: b.id,
+    from: NAME,
+    items: b.items.map(({ id, name, size, kind }) => ({ id, name, size, kind })),
+  });
+}
+
+function handleOutboxFile(url, res) {
+  const b = outbox.get(url.searchParams.get('batch') || '');
+  const it = b && b.items.find((i) => i.id === url.searchParams.get('id'));
+  if (!it) return sendJSON(res, 404, { error: 'Ya no está disponible' });
+  let st;
+  try { st = fs.statSync(it.path); } catch { return sendJSON(res, 404, { error: 'El archivo ya no existe en el PC' }); }
+  b.started = true;
+  const index = b.items.indexOf(it);
+  const n = b.items.length;
+  let sent = 0;
+  let last = 0;
+  const report = (force) => {
+    const now = Date.now();
+    if (!force && now - last < 120) return;
+    last = now;
+    const part = st.size ? Math.min(1, sent / st.size) : 1;
+    const pct = `${Math.round(part * 100)} %`;
+    outboxCard(b, {
+      index, fraction: (index + part) / n, title: 'Enviando al iPhone…',
+      subtitle: n > 1 ? `${index + 1} de ${n} · ${pct}` : `${it.name} · ${pct}`,
+    });
+  };
+  const counter = new Transform({
+    transform(chunk, _encoding, done) {
+      sent += chunk.length;
+      report(false);
+      done(null, chunk);
+    },
+  });
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
+  report(true);
+  pipeline(fs.createReadStream(it.path), counter, res, (err) => {
+    if (err) log('envío al iPhone cortado', it.name, err.message);
+  });
+}
+
+function handleOutboxAck(body, res) {
+  const b = outbox.get(String(body.batch || ''));
+  if (!b) return sendJSON(res, 200, { ok: true });
+  outbox.delete(b.id);
+  const photos = Number(body.photos) || 0;
+  const files = Number(body.files) || 0;
+  const n = b.items.length;
+  const where = [];
+  if (photos) where.push(photos === 1 ? '1 en Fotos' : `${photos} en Fotos`);
+  if (files) where.push(files === 1 ? '1 en Archivos' : `${files} en Archivos`);
+  const title = !photos && !files ? 'No se pudo guardar en el iPhone'
+    : n === 1 ? 'Enviado al iPhone' : `${n} archivos enviados al iPhone`;
+  const subtitle = where.length ? `Guardado: ${where.join(' y ')}` : 'Vuelve a intentarlo';
+  log('enviado al iPhone', `${n} archivo(s)`, subtitle);
+  notify(
+    {
+      op: 'done', id: b.id, kind: outboxKind(b), title, subtitle, source: 'para el iPhone', count: n,
+      images: b.items.filter((i) => i.kind !== 'file').slice(0, 3).map((i) => i.path),
+      path: n === 1 ? b.items[0].path : undefined,
+      folder: path.dirname(b.items[0].path),
+    },
+    { title, body: subtitle },
+  );
+  sendJSON(res, 200, { ok: true });
+}
+
+// Nobody opened the app in time: drop the batch and say so.
+setInterval(() => {
+  for (const b of outbox.values()) {
+    if (b.started || Date.now() - b.created < OUTBOX_TTL_MS) continue;
+    outbox.delete(b.id);
+    sendToNotifier({ op: 'fail', id: b.id, title: 'No se envió al iPhone', subtitle: 'Abre PC Drop en el iPhone y vuelve a enviarlo' });
+  }
+}, 60_000).unref();
+
 // ---------- Server ----------
 
 const server = http.createServer((req, res) => {
@@ -553,6 +698,13 @@ const server = http.createServer((req, res) => {
       if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });
       return readJSON(req, res, (body) => handlePairDecide(body, res));
     }
+    if (req.method === 'POST' && url.pathname === '/outbox/add') {
+      if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });
+      return readJSON(req, res, (body) => outboxAdd(body, res));
+    }
+    if (req.method === 'GET' && url.pathname === '/outbox') return handleOutboxList(res);
+    if (req.method === 'GET' && url.pathname === '/outbox/file') return handleOutboxFile(url, res);
+    if (req.method === 'POST' && url.pathname === '/outbox/ack') return readJSON(req, res, (body) => handleOutboxAck(body, res));
     if (req.method === 'POST' && url.pathname === '/upload') return handleUpload(req, res, remote, who);
     if (req.method === 'POST' && url.pathname === '/link') return readJSON(req, res, (body) => handleLink(body, res, who));
     if (req.method === 'POST' && url.pathname === '/text') return readJSON(req, res, (body) => handleText(body, res, who));
