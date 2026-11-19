@@ -60,6 +60,29 @@ enum PairingStore {
     }
 }
 
+/// Addresses typed by hand ("100.x.y.z" or a Tailscale name), for finding the PC when the phone
+/// isn't on the same Wi‑Fi. Stored only on the phone.
+enum ManualHosts {
+    private static let key = "pcdrop.manualHosts.v1"
+
+    static var all: [String] {
+        UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    /// Returns false if it doesn't look like an address.
+    @discardableResult
+    static func add(_ text: String) -> Bool {
+        let host = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-")
+        guard !host.isEmpty, host.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              URL(string: "http://\(host):\(PCDropConfig.port)/hello") != nil else { return false }
+        var list = all.filter { $0 != host }
+        list.insert(host, at: 0)
+        UserDefaults.standard.set(Array(list.prefix(5)), forKey: key)
+        return true
+    }
+}
+
 /// Files the PC queued for this iPhone.
 struct OutboxItem: Decodable, Equatable {
     let id: String

@@ -3,6 +3,8 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var askAddress = false
+    @State private var address = ""
 
     var body: some View {
         ScrollView {
@@ -15,6 +17,16 @@ struct ContentView: View {
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
         .onAppear { model.activate() }
+        .alert("Dirección del PC", isPresented: $askAddress) {
+            TextField("100.x.y.z", text: $address)
+                .keyboardType(.numbersAndPunctuation)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Buscar") { model.useAddress(address) }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Su IP de Tailscale (o la de casa). En el PC la ves en el icono de Tailscale de la barra de tareas.")
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 model.activate()
@@ -63,10 +75,19 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
         case .notFound, .failed:
-            Button(action: model.refresh) {
-                Label("Reintentar", systemImage: "arrow.clockwise")
+            VStack(spacing: 12) {
+                Button(action: model.refresh) {
+                    Label("Reintentar", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    address = ""
+                    askAddress = true
+                } label: {
+                    Label("Escribir dirección del PC", systemImage: "keyboard")
+                        .font(.subheadline)
+                }
             }
-            .buttonStyle(.bordered)
         default:
             EmptyView()
         }

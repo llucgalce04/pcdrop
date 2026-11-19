@@ -26,8 +26,14 @@ final class PCClient {
     /// otherwise by asking around the Wi‑Fi.
     func discover() async -> FoundPC? {
         let pairing = PairingStore.load()
-        if let pairing, let pc = await firstAnswer(pairing.hosts, token: pairing.token) {
+        let manual = ManualHosts.all
+        if let pairing, let pc = await firstAnswer(pairing.hosts + manual.filter { !pairing.hosts.contains($0) },
+                                                   token: pairing.token) {
             PairingStore.refresh(from: pc)
+            return pc
+        }
+        // Not paired yet but the user typed the PC's address (e.g. its Tailscale IP when away from home).
+        if pairing == nil, let pc = await firstAnswer(manual, token: nil) {
             return pc
         }
         let nearby = await scanWiFi()

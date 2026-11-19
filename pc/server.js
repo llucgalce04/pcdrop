@@ -674,6 +674,8 @@ setInterval(() => {
 
 // ---------- Server ----------
 
+const helloSeen = new Map(); // Tailscale address -> last time it said hello
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://pcdrop');
   const remote = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
@@ -681,6 +683,11 @@ const server = http.createServer((req, res) => {
   try {
     // Public: lets a phone find this PC and ask to pair. Reveals only the PC's display name.
     if (req.method === 'GET' && url.pathname === '/hello') {
+      // Note phones arriving over Tailscale (once a minute each), to check remote access works.
+      if (isTailscale(remote) && Date.now() - (helloSeen.get(remote) || 0) > 60_000) {
+        helloSeen.set(remote, Date.now());
+        log('hola por Tailscale desde', remote, who ? `(${who.name}, emparejado)` : '(sin emparejar)');
+      }
       const info = { app: 'pcdrop', id: cfg.id, name: NAME, version: VERSION, paired: Boolean(who) };
       if (who) info.hosts = addresses();
       return sendJSON(res, 200, info);

@@ -135,6 +135,16 @@ final class AppModel: ObservableObject {
         withAnimation(.spring()) { inbox = .saved(photos: photos, files: files) }
     }
 
+    /// "Escribir dirección del PC": e.g. its Tailscale IP when the phone isn't on the home Wi‑Fi.
+    func useAddress(_ text: String) {
+        guard ManualHosts.add(text) else {
+            status = .failed("Esa dirección no parece válida. Escribe algo como 100.82.14.109.")
+            return
+        }
+        status = .notFound // lets refresh() run even after a failure
+        refresh()
+    }
+
     func openPhotos() {
         if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) }
     }
@@ -177,9 +187,12 @@ final class AppModel: ObservableObject {
         case .searching:
             return " "
         case .notFound:
-            return "Conéctate a la misma Wi‑Fi que el PC (o activa Tailscale) y revisa Ajustes › PC Drop › Red local."
+            if PairingStore.load() == nil {
+                return "La primera vez la app busca el PC en la Wi‑Fi de casa. Si estás fuera, escribe su dirección de Tailscale (en el PC: 100.x.x.x)."
+            }
+            return "Conéctate a la Wi‑Fi de casa o activa Tailscale en el iPhone, y revisa Ajustes › PC Drop › Red local."
         case .unpaired:
-            return "Empareja la app una vez para recibir lo que envíes desde el PC."
+            return "Empareja la app una vez para recibir lo que envíes desde el PC. Tendrás que aceptarlo en el PC."
         case .pairing:
             return "Acepta en el PC si ves este mismo código"
         case .ready:
