@@ -138,7 +138,7 @@ final class AppModel: ObservableObject {
     /// "Escribir dirección del PC": e.g. its Tailscale IP when the phone isn't on the home Wi‑Fi.
     func useAddress(_ text: String) {
         guard ManualHosts.add(text) else {
-            status = .failed("Esa dirección no parece válida. Escribe algo como 100.82.14.109.")
+            status = .failed("Esa dirección no parece válida. Escribe algo como 100.x.y.z (la IP de Tailscale del PC).")
             return
         }
         status = .notFound // lets refresh() run even after a failure
