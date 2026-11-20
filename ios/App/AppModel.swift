@@ -14,7 +14,8 @@ final class AppModel: ObservableObject {
     enum Inbox: Equatable {
         case idle
         case receiving(index: Int, total: Int, fraction: Double)
-        case saved(photos: Int, files: Int)
+        /// `copied`: text or link from the PC that is now in this iPhone's clipboard.
+        case saved(photos: Int, files: Int, copied: String?)
         case failed(String)
     }
 
@@ -97,6 +98,8 @@ final class AppModel: ObservableObject {
         var doneBytes: Int64 = 0
         var photos = 0
         var files = 0
+        var copied = 0
+        var copiedText: String?
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PCDrop-in-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -104,6 +107,14 @@ final class AppModel: ObservableObject {
         withAnimation { inbox = .receiving(index: 0, total: total, fraction: 0) }
 
         for (index, item) in items.enumerated() {
+            if let text = item.text, item.kind == "text" || item.kind == "link" {
+                // Copied on the PC: straight into this iPhone's clipboard, ready to paste.
+                UIPasteboard.general.string = text
+                copied += 1
+                copiedText = text
+                doneBytes += item.size
+                continue
+            }
             let sub = dir.appendingPathComponent(String(index), isDirectory: true)
             try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
             let target = sub.appendingPathComponent(item.name)
@@ -129,10 +140,23 @@ final class AppModel: ObservableObject {
 
         try? FileManager.default.removeItem(at: dir)
         UIApplication.shared.isIdleTimerDisabled = false
-        await PCClient.shared.acknowledge(batch: batch, photos: photos, files: files, at: pc)
+        await PCClient.shared.acknowledge(batch: batch, photos: photos, files: files, copied: copied, at: pc)
         if case .failed = inbox { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        withAnimation(.spring()) { inbox = .saved(photos: photos, files: files) }
+        withAnimation(.spring()) { inbox = .saved(photos: photos, files: files, copied: copiedText) }
+    }
+
+    /// The copied text, if it is a web address.
+    func link(in text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains(" "), !trimmed.contains("\n"),
+              let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
+    func open(_ url: URL) {
+        UIApplication.shared.open(url)
     }
 
     /// "Escribir dirección del PC": e.g. its Tailscale IP when the phone isn't on the home Wi‑Fi.

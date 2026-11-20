@@ -191,10 +191,12 @@ final class PCClient {
     }
 
     /// Tells the PC it can show "Enviado al iPhone" and forget the batch.
-    func acknowledge(batch: String, photos: Int, files: Int, at pc: FoundPC) async {
+    func acknowledge(batch: String, photos: Int, files: Int, copied: Int, at pc: FoundPC) async {
         var request = makeRequest(pc, path: "outbox/ack")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["batch": batch, "photos": photos, "files": files])
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "batch": batch, "photos": photos, "files": files, "copied": copied,
+        ] as [String: Any])
         _ = try? await transferSession.data(for: request)
     }
 

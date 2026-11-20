@@ -83,12 +83,14 @@ enum ManualHosts {
     }
 }
 
-/// Files the PC queued for this iPhone.
+/// What the PC queued for this iPhone: files, or text/a link copied on the PC.
 struct OutboxItem: Decodable, Equatable {
     let id: String
     let name: String
     let size: Int64
-    let kind: String // photo | video | file
+    let kind: String // photo | video | file | text | link
+    /// Set for text and links: they go to the iPhone's clipboard, nothing is downloaded.
+    let text: String?
 }
 
 struct OutboxBatch: Decodable {

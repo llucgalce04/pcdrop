@@ -170,7 +170,7 @@ function startNotifier() {
       buffer = buffer.slice(nl + 1);
       const closed = /^CLOSED (\S+)/.exec(line);
       if (closed && outbox.has(closed[1])) {
-        outbox.delete(closed[1]);
+        dropBatch(outbox.get(closed[1]));
         log('envío al iPhone cancelado desde la tarjeta');
       }
       const m = /^SKIP (\S+)/.exec(line);
@@ -180,6 +180,8 @@ function startNotifier() {
       }
       if (m) fallbacks.delete(m[1]);
       if (line.startsWith('SEND ')) sendFromTray(line.slice(5));
+      if (line.startsWith('CLIP ')) clipboardToPhone(line.slice(5));
+      if (line === 'HOTKEY busy') log('aviso: otro programa ya usa Ctrl+Alt+C; queda solo el menú del icono');
     }
   });
   child.stdin.on('error', () => {});
@@ -227,6 +229,20 @@ function sendFromTray(json) {
   try { paths = JSON.parse(json); } catch { /* ignore a garbled line */ }
   const r = queueForPhone(Array.isArray(paths) ? paths.map(String) : []);
   if (r.error) notify({ kind: 'file', title: 'No se envió al iPhone', subtitle: r.error }, { title: 'No se envió al iPhone', body: r.error });
+}
+
+// "Enviar portapapeles al iPhone" / Ctrl+Alt+C: the notifier read the clipboard for us.
+function clipboardToPhone(json) {
+  let c = {};
+  try { c = JSON.parse(json) || {}; } catch { /* ignore a garbled line */ }
+  let r;
+  if (Array.isArray(c.files)) r = queueForPhone(c.files.map(String));
+  else if (typeof c.image === 'string') r = queueForPhone([c.image], { temp: isClipFile(c.image) });
+  else if (typeof c.text === 'string' && c.text.trim()) r = queueText(c.text);
+  else r = { error: c.error || 'Copia texto, una imagen o archivos y vuelve a probar', title: 'El portapapeles está vacío' };
+  if (!r.error) return;
+  const title = r.title || 'No se envió al iPhone';
+  notify({ kind: 'text', title, subtitle: r.error, source: 'para el iPhone' }, { title, body: r.error });
 }
 
 // Final card ("done" for a transfer, "show" for links/text/pairing), with a Windows toast as fallback.
@@ -566,7 +582,30 @@ async function handleText(body, res, who) {
 // an app receive in the background, so the PC Drop app collects them as soon as it is opened.
 
 const OUTBOX_TTL_MS = 15 * 60_000;
-const outbox = new Map(); // id -> { id, created, started, items: [{ id, path, name, size, kind }] }
+const MAX_CLIP_TEXT = 1_000_000;
+// id -> { id, created, started, items: [{ id, path, name, size, kind, temp? } | { id, name, size, kind: 'text'|'link', text }] }
+const outbox = new Map();
+
+// Pictures taken from the clipboard are written here by the notifier and deleted once sent.
+const CLIP_DIR = path.join(os.tmpdir(), 'PCDrop');
+
+function isClipFile(p) {
+  return path.resolve(p).toLowerCase().startsWith(CLIP_DIR.toLowerCase() + path.sep);
+}
+
+function dropBatch(b) {
+  outbox.delete(b.id);
+  const temps = b.items.filter((i) => i.temp);
+  // A little later: the final card may still be showing the picture.
+  if (temps.length) setTimeout(() => temps.forEach((i) => fs.rm(i.path, { force: true }, () => {})), 30_000);
+}
+
+function snippet(text, max = 120) {
+  const oneLine = String(text).replace(/\s+/g, ' ').trim();
+  return oneLine.length > max ? oneLine.slice(0, max - 1) + '…' : oneLine;
+}
+
+const isLink = (text) => /^https?:\/\/\S+$/i.test(text.trim());
 
 function outboxKind(b) {
   if (b.items.length === 1) return b.items[0].kind;
@@ -583,9 +622,11 @@ function outboxCardKind(b) {
 
 function outboxCard(b, extra) {
   const n = b.items.length;
+  const kind = outboxCardKind(b);
   sendToNotifier({
-    op: 'progress', id: b.id, kind: outboxCardKind(b), count: n, index: 0, fraction: 0, source: 'para el iPhone',
-    title: n === 1 ? 'Listo para tu iPhone' : `${n} archivos listos para tu iPhone`,
+    op: 'progress', id: b.id, kind, count: n, index: 0, fraction: 0, source: 'para el iPhone',
+    title: kind === 'text' ? 'Texto listo para tu iPhone' : kind === 'link' ? 'Enlace listo para tu iPhone'
+      : n === 1 ? 'Listo para tu iPhone' : `${n} archivos listos para tu iPhone`,
     subtitle: 'Abre PC Drop en el iPhone para recibir',
     ...extra,
   });
@@ -597,30 +638,47 @@ function outboxAdd(body, res) {
   sendJSON(res, 200, { ok: true, ...r });
 }
 
-// Queues local files for the iPhone (from "Enviar a", the Start menu entry or the tray menu).
-function queueForPhone(paths) {
+// Queues local files for the iPhone (from "Enviar a", the Start menu, the tray menu, the clipboard).
+function queueForPhone(paths, { temp = false } = {}) {
   const items = [];
   for (const p of paths) {
     try {
       const st = fs.statSync(p);
-      if (st.isFile()) items.push({ id: crypto.randomBytes(6).toString('hex'), path: p, name: path.basename(p), size: st.size, kind: kindOf(p) });
+      if (st.isFile()) items.push({ id: crypto.randomBytes(6).toString('hex'), path: p, name: path.basename(p), size: st.size, kind: kindOf(p), temp });
     } catch {
       // vanished or unreadable: skip it
     }
   }
   if (!items.length) return { error: 'Nada que enviar (solo archivos, no carpetas)' };
+  return enqueue(items);
+}
 
-  // Explorer may call us once per selected file: files queued within 2 s go together.
+// Copied text or a link: the app puts it in the iPhone's clipboard. Older app versions download
+// it as a .txt file instead (that's what /outbox/file serves for it).
+function queueText(text) {
+  if (text.length > MAX_CLIP_TEXT) return { error: 'El texto copiado es demasiado largo (máx. 1 millón de caracteres)' };
+  const link = isLink(text);
+  return enqueue([{
+    id: crypto.randomBytes(6).toString('hex'),
+    name: link ? 'Enlace.txt' : 'Texto copiado.txt',
+    size: Buffer.byteLength(text),
+    kind: link ? 'link' : 'text',
+    text: link ? text.trim() : text,
+  }]);
+}
+
+function enqueue(items) {
+  // Explorer may call us once per selected file: things queued within 2 s go together.
   let b = [...outbox.values()].find((x) => !x.started && Date.now() - x.created < 2000);
   if (!b) {
     b = { id: 'out-' + crypto.randomBytes(5).toString('hex'), created: Date.now(), started: false, items: [] };
     outbox.set(b.id, b);
   }
   b.items.push(...items);
-  log('para el iPhone:', items.map((i) => i.name).join(', '));
+  log('para el iPhone:', items.map((i) => (i.text != null ? `${i.kind === 'link' ? 'enlace' : 'texto'} (${i.text.length} caracteres)` : i.name)).join(', '));
   outboxCard(b);
   for (const it of items) {
-    if (it.kind === 'file') continue;
+    if (!it.path || it.kind === 'file') continue;
     previewOf(it.path).then((thumb) => sendToNotifier({ op: 'file', id: b.id, kind: it.kind, path: it.path, thumb }));
   }
   return { batch: b.id, count: b.items.length };
@@ -632,7 +690,7 @@ function handleOutboxList(res) {
   sendJSON(res, 200, {
     batch: b.id,
     from: NAME,
-    items: b.items.map(({ id, name, size, kind }) => ({ id, name, size, kind })),
+    items: b.items.map(({ id, name, size, kind, text }) => ({ id, name, size, kind, text })),
   });
 }
 
@@ -640,6 +698,13 @@ function handleOutboxFile(url, res) {
   const b = outbox.get(url.searchParams.get('batch') || '');
   const it = b && b.items.find((i) => i.id === url.searchParams.get('id'));
   if (!it) return sendJSON(res, 404, { error: 'Ya no está disponible' });
+  if (it.text != null) {
+    // Only older app versions ask for this: they keep the text as a .txt in Files.
+    b.started = true;
+    const body = Buffer.from(it.text, 'utf8');
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+    return res.end(body);
+  }
   let st;
   try { st = fs.statSync(it.path); } catch { return sendJSON(res, 404, { error: 'El archivo ya no existe en el PC' }); }
   b.started = true;
@@ -675,34 +740,52 @@ function handleOutboxFile(url, res) {
 function handleOutboxAck(body, res) {
   const b = outbox.get(String(body.batch || ''));
   if (!b) return sendJSON(res, 200, { ok: true });
-  outbox.delete(b.id);
+  dropBatch(b);
   const photos = Number(body.photos) || 0;
   const files = Number(body.files) || 0;
+  const copied = Number(body.copied) || 0;
   const n = b.items.length;
-  const where = [];
-  if (photos) where.push(photos === 1 ? '1 en Fotos' : `${photos} en Fotos`);
-  if (files) where.push(files === 1 ? '1 en Archivos' : `${files} en Archivos`);
-  const title = !photos && !files ? 'No se pudo guardar en el iPhone'
-    : n === 1 ? 'Enviado al iPhone' : `${n} archivos enviados al iPhone`;
-  const subtitle = where.length ? `Guardado: ${where.join(' y ')}` : 'Vuelve a intentarlo';
-  log('enviado al iPhone', `${n} archivo(s)`, subtitle);
+  const texts = b.items.filter((i) => i.text != null);
+  let title;
+  let subtitle;
+  if (texts.length === n && copied) {
+    title = texts[0].kind === 'link' ? 'Enlace copiado en el iPhone' : 'Texto copiado en el iPhone';
+    subtitle = snippet(texts[0].text);
+  } else {
+    const where = [];
+    if (photos) where.push(photos === 1 ? '1 en Fotos' : `${photos} en Fotos`);
+    if (files) where.push(files === 1 ? '1 en Archivos' : `${files} en Archivos`);
+    if (copied) where.push('texto en el portapapeles');
+    title = !photos && !files && !copied ? 'No se pudo guardar en el iPhone'
+      : n === 1 ? 'Enviado al iPhone' : `${n} archivos enviados al iPhone`;
+    subtitle = where.length ? `Guardado: ${where.join(' y ')}` : 'Vuelve a intentarlo';
+  }
+  log('enviado al iPhone', `${n} elemento(s)`, subtitle);
+  const first = b.items[0];
+  const real = first.path && !first.temp; // clipboard pictures are deleted: nothing to open later
   notify(
     {
       op: 'done', id: b.id, kind: outboxKind(b), title, subtitle, source: 'para el iPhone', count: n,
-      images: b.items.filter((i) => i.kind !== 'file').slice(0, 3).map((i) => i.path),
-      path: n === 1 ? b.items[0].path : undefined,
-      folder: path.dirname(b.items[0].path),
+      images: b.items.filter((i) => i.kind === 'photo' || i.kind === 'video').slice(0, 3).map((i) => i.path),
+      path: n === 1 && real ? first.path : undefined,
+      folder: real ? path.dirname(first.path) : undefined,
     },
     { title, body: subtitle },
   );
   sendJSON(res, 200, { ok: true });
 }
 
-// Nobody opened the app in time: drop the batch and say so.
+// Nobody opened the app in time: drop the batch and say so. Batches that started but never
+// finished (the app was closed mid-way) go quietly after a few hours.
 setInterval(() => {
   for (const b of outbox.values()) {
-    if (b.started || Date.now() - b.created < OUTBOX_TTL_MS) continue;
-    outbox.delete(b.id);
+    const age = Date.now() - b.created;
+    if (b.started) {
+      if (age > 6 * 60 * 60_000) dropBatch(b);
+      continue;
+    }
+    if (age < OUTBOX_TTL_MS) continue;
+    dropBatch(b);
     sendToNotifier({ op: 'fail', id: b.id, title: 'No se envió al iPhone', subtitle: 'Abre PC Drop en el iPhone y vuelve a enviarlo' });
   }
 }, 60_000).unref();
@@ -780,6 +863,8 @@ process.on('uncaughtException', (e) => log('excepción', e.stack || e.message));
 for (const f of fs.readdirSync(SAVE_DIR)) {
   if (/^\.pcdrop-[0-9a-f]+\.part$/.test(f)) fs.rmSync(path.join(SAVE_DIR, f), { force: true });
 }
+// Clipboard pictures of a previous run (the outbox doesn't survive a restart).
+fs.rmSync(CLIP_DIR, { recursive: true, force: true });
 
 startNotifier();
 

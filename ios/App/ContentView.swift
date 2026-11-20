@@ -108,12 +108,32 @@ struct ContentView: View {
                     ProgressView(value: fraction)
                 }
             }
-        case .saved(let photos, let files):
+        case .saved(let photos, let files, let copied):
             Panel {
                 VStack(alignment: .leading, spacing: 12) {
-                    Label(savedText(photos: photos, files: files), systemImage: "checkmark.circle.fill")
-                        .font(.headline)
-                        .foregroundColor(photos + files > 0 ? .green : .red)
+                    if let copied = copied {
+                        Label("Copiado en el portapapeles", systemImage: "doc.on.clipboard.fill")
+                            .font(.headline)
+                            .foregroundColor(.green)
+                        Text(copied.trimmingCharacters(in: .whitespacesAndNewlines))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let url = model.link(in: copied) {
+                            Button {
+                                model.open(url)
+                            } label: {
+                                Label("Abrir enlace", systemImage: "safari")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    if photos + files > 0 || copied == nil {
+                        Label(savedText(photos: photos, files: files), systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                            .foregroundColor(photos + files > 0 ? .green : .red)
+                    }
                     HStack(spacing: 10) {
                         if photos > 0 {
                             Button(action: model.openPhotos) {
@@ -158,8 +178,9 @@ struct ContentView: View {
                 Divider().padding(.vertical, 2)
                 Text("Del PC al iPhone")
                     .font(.headline)
-                StepRow(number: 1, text: "En el PC: clic derecho › Mostrar más opciones › Enviar a › iPhone (PC Drop).")
-                StepRow(number: 2, text: "Abre esta app: se descarga sola. Fotos y vídeos van a Fotos; el resto a Archivos › En mi iPhone › PC Drop.")
+                StepRow(number: 1, text: "En el PC: icono de PC Drop junto al reloj › Enviar al iPhone…, o clic derecho en un archivo › Enviar a › iPhone (PC Drop).")
+                StepRow(number: 2, text: "¿Algo copiado en el PC? Pulsa Ctrl+Alt+C: el texto y los enlaces llegan al portapapeles del iPhone y las imágenes a Fotos.")
+                StepRow(number: 3, text: "Abre esta app: se recibe solo. Fotos y vídeos van a Fotos; el resto a Archivos › En mi iPhone › PC Drop.")
                 Text("La primera vez, tanto aquí como en Compartir, el PC te pedirá permitir el emparejamiento con un código.")
                     .font(.footnote)
                     .foregroundColor(.secondary)

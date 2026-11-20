@@ -241,9 +241,11 @@ namespace PCDrop
         readonly WinForms.ToolStripLabel header = new WinForms.ToolStripLabel("PC Drop");
         readonly WinForms.ToolStripLabel state = new WinForms.ToolStripLabel("Iniciando…");
         readonly WinForms.ToolStripMenuItem send = new WinForms.ToolStripMenuItem("Enviar al iPhone…");
+        readonly WinForms.ToolStripMenuItem clip = new WinForms.ToolStripMenuItem("Enviar portapapeles al iPhone");
         readonly WinForms.ToolStripMenuItem open = new WinForms.ToolStripMenuItem("Abrir carpeta de recibidos");
         readonly WinForms.ToolStripMenuItem copy = new WinForms.ToolStripMenuItem("Tailscale no conectado");
         readonly TextWriter output;
+        readonly HotKey hotKey;
         string folder, tailscale;
 
         public Tray(TextWriter output, bool visible)
@@ -260,19 +262,28 @@ namespace PCDrop
             state.Tag = DarkMenu.DimTag;
             state.Margin = new WinForms.Padding(10, 0, 24, 6);
             send.Font = new Drawing.Font("Segoe UI Semibold", 9.75f);
-            foreach (var item in new[] { send, open, copy }) item.Padding = new WinForms.Padding(2, 5, 2, 5);
+            foreach (var item in new[] { send, clip, open, copy }) item.Padding = new WinForms.Padding(2, 5, 2, 5);
+            clip.ShortcutKeyDisplayString = "Ctrl+Alt+C";
+            clip.ShowShortcutKeys = true;
             copy.Tag = DarkMenu.DimTag;
             copy.Enabled = false;
 
             send.Click += (s, e) => PickAndSend();
+            clip.Click += (s, e) => SendClipboard();
             open.Click += (s, e) => OpenFolder();
             copy.Click += (s, e) => CopyAddress();
 
             menu.Items.AddRange(new WinForms.ToolStripItem[] {
-                header, state, new WinForms.ToolStripSeparator(), send, open, new WinForms.ToolStripSeparator(), copy,
+                header, state, new WinForms.ToolStripSeparator(), send, clip, open, new WinForms.ToolStripSeparator(), copy,
             });
 
             if (!visible) return;
+            hotKey = new HotKey(SendClipboard);
+            if (!hotKey.Registered)
+            {
+                clip.ShortcutKeyDisplayString = "";
+                output.WriteLine("HOTKEY busy"); // another program already uses Ctrl+Alt+C
+            }
             icon = new WinForms.NotifyIcon();
             icon.Icon = MakeIcon();
             icon.Text = "PC Drop";
@@ -321,6 +332,12 @@ namespace PCDrop
             string[] files = Picker.Choose();
             if (files == null || files.Length == 0) return;
             output.WriteLine("SEND " + new JavaScriptSerializer().Serialize(files));
+        }
+
+        // Menu item or Ctrl+Alt+C: whatever was copied goes to the iPhone.
+        void SendClipboard()
+        {
+            output.WriteLine("CLIP " + ClipboardGrab.Read());
         }
 
         void OpenFolder()
@@ -389,6 +406,7 @@ namespace PCDrop
 
         public void Dispose()
         {
+            if (hotKey != null) hotKey.Dispose();
             if (icon != null)
             {
                 icon.Visible = false;
@@ -435,8 +453,9 @@ namespace PCDrop
 
         protected override void OnRenderItemText(WinForms.ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = (string)e.Item.Tag == DimTag || !e.Item.Enabled ? Dim : Text;
-            if (e.Item is WinForms.ToolStripMenuItem)
+            bool shortcut = e.Text != e.Item.Text; // the "Ctrl+Alt+C" on the right
+            e.TextColor = shortcut || (string)e.Item.Tag == DimTag || !e.Item.Enabled ? Dim : Text;
+            if (e.Item is WinForms.ToolStripMenuItem && !shortcut)
             {
                 // A bit more room on the left than the default without an image margin.
                 var r = e.TextRectangle;
@@ -473,6 +492,140 @@ namespace PCDrop
             public override Drawing.Color ImageMarginGradientBegin { get { return Back; } }
             public override Drawing.Color ImageMarginGradientMiddle { get { return Back; } }
             public override Drawing.Color ImageMarginGradientEnd { get { return Back; } }
+        }
+    }
+
+    // Global Ctrl+Alt+C (works from any app) through a message-only window.
+    class HotKey : WinForms.NativeWindow, IDisposable
+    {
+        [DllImport("user32.dll")]
+        static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint key);
+
+        [DllImport("user32.dll")]
+        static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        const int WM_HOTKEY = 0x0312;
+        const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000;
+        readonly Action pressed;
+        public readonly bool Registered;
+
+        public HotKey(Action pressed)
+        {
+            this.pressed = pressed;
+            var cp = new WinForms.CreateParams();
+            cp.Parent = new IntPtr(-3); // HWND_MESSAGE
+            CreateHandle(cp);
+            Registered = RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x43 /* C */);
+        }
+
+        protected override void WndProc(ref WinForms.Message m)
+        {
+            if (m.Msg == WM_HOTKEY)
+            {
+                try { pressed(); }
+                catch { }
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (Handle != IntPtr.Zero)
+            {
+                UnregisterHotKey(Handle, 1);
+                DestroyHandle();
+            }
+        }
+    }
+
+    // Reads the clipboard into one JSON line for the server:
+    //   {"files":[...]}  files copied in Explorer, sent as they are
+    //   {"image":path}   a picture (screenshot, copied image) saved as PNG under %TEMP%\PCDrop;
+    //                    the server deletes it once the iPhone has it
+    //   {"text":"..."}   text or a link: ends up in the iPhone's clipboard
+    //   {"empty":true} / {"error":"..."}
+    static class ClipboardGrab
+    {
+        public static string Read()
+        {
+            var json = new JavaScriptSerializer();
+            json.MaxJsonLength = 64 * 1024 * 1024;
+            var d = new Dictionary<string, object>();
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    Fill(d);
+                    break;
+                }
+                catch (Exception e)
+                {
+                    // Another app may be holding the clipboard open for a moment.
+                    d.Clear();
+                    if (attempt < 5) { Thread.Sleep(80); continue; }
+                    d["error"] = "No se pudo leer el portapapeles (" + e.Message + ")";
+                    break;
+                }
+            }
+            return json.Serialize(d);
+        }
+
+        static void Fill(Dictionary<string, object> d)
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                var files = new List<string>();
+                foreach (string f in Clipboard.GetFileDropList()) files.Add(f);
+                d["files"] = files;
+                return;
+            }
+            string text = Clipboard.ContainsText() ? Clipboard.GetText() : null;
+            bool hasText = text != null && text.Trim().Length > 0;
+            bool hasImage = Clipboard.ContainsData("PNG") || Clipboard.ContainsImage();
+            // A copied image often carries its address as text too: the image wins then.
+            // Text that comes with a picture of itself (Excel, Word) stays text.
+            if (hasImage && (!hasText || LooksLikeUrl(text)))
+            {
+                d["image"] = SaveImage();
+                return;
+            }
+            if (hasText) d["text"] = text;
+            else d["empty"] = true;
+        }
+
+        static bool LooksLikeUrl(string text)
+        {
+            string t = text.Trim();
+            return t.IndexOf(' ') < 0 && t.IndexOf('\n') < 0 &&
+                (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                 t.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                 t.StartsWith("data:", StringComparison.OrdinalIgnoreCase));
+        }
+
+        static string SaveImage()
+        {
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "PCDrop");
+            Directory.CreateDirectory(dir);
+            string stem = "Captura " + DateTime.Now.ToString("yyyy-MM-dd HH.mm.ss");
+            string file = System.IO.Path.Combine(dir, stem + ".png");
+            for (int n = 2; File.Exists(file); n++) file = System.IO.Path.Combine(dir, stem + " (" + n + ").png");
+
+            // Snipping Tool, browsers... offer real PNG bytes (keeps transparency): use them as they are.
+            var png = Clipboard.ContainsData("PNG") ? Clipboard.GetData("PNG") as Stream : null;
+            if (png != null)
+            {
+                using (png)
+                using (var outFile = File.Create(file))
+                    png.CopyTo(outFile);
+                return file;
+            }
+            using (var img = WinForms.Clipboard.GetImage())
+            {
+                if (img == null) throw new InvalidOperationException("imagen vacía");
+                img.Save(file, Drawing.Imaging.ImageFormat.Png);
+            }
+            return file;
         }
     }
 
