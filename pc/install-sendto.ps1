@@ -23,3 +23,14 @@ $lnk.IconLocation = "$(Join-Path $here 'icon.ico'),0"
 $lnk.Description = 'Enviar al iPhone con PC Drop'
 $lnk.Save()
 "Enviar a > iPhone (PC Drop) creado"
+
+# Start menu: "PC Drop" opens a file picker and sends the chosen files to the iPhone.
+$programs = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs'
+$start = $shell.CreateShortcut((Join-Path $programs 'PC Drop.lnk'))
+$start.TargetPath = Join-Path $here 'notifier.exe'
+$start.Arguments = '--send'
+$start.WorkingDirectory = $here
+$start.IconLocation = "$(Join-Path $here 'icon.ico'),0"
+$start.Description = 'Enviar archivos al iPhone'
+$start.Save()
+"Inicio > PC Drop creado"

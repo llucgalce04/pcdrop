@@ -20,7 +20,7 @@ const SAVE_DIR = path.resolve(cfg.saveDir || path.join(os.homedir(), 'Downloads'
 const NAME = cfg.name || os.hostname();
 const ADMIN_TOKEN = String(cfg.token || ''); // local only: used by open.js to approve pairings
 const LOG_FILE = path.join(ROOT, 'pcdrop.log');
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const BATCH_TIMEOUT_MS = 60_000;
 const PAIR_TTL_MS = 120_000;
 const MAX_PENDING_PAIRS = 3;
@@ -179,9 +179,11 @@ function startNotifier() {
         toast(fallbacks.get(m[1]));
       }
       if (m) fallbacks.delete(m[1]);
+      if (line.startsWith('SEND ')) sendFromTray(line.slice(5));
     }
   });
   child.stdin.on('error', () => {});
+  trayStatus(true);
   child.on('error', (e) => log('notifier: error', e.message));
   child.on('exit', (code) => {
     if (notifier === child) notifier = null;
@@ -200,6 +202,31 @@ function sendToNotifier(msg) {
   } catch {
     return false;
   }
+}
+
+// The tray icon's menu: PC name, paired phones, Tailscale address. Re-sent when it changes.
+let lastTrayStatus = '';
+function trayStatus(force) {
+  const msg = {
+    op: 'status',
+    name: NAME,
+    version: VERSION,
+    folder: SAVE_DIR,
+    devices: cfg.devices.map((d) => d.name || 'iPhone'),
+    tailscale: addresses().find(isTailscale) || null,
+  };
+  const json = JSON.stringify(msg);
+  if (!force && json === lastTrayStatus) return;
+  if (sendToNotifier(msg)) lastTrayStatus = json;
+}
+setInterval(trayStatus, 20_000).unref();
+
+// "Enviar al iPhone…" in the tray menu: the notifier answers "SEND [paths]".
+function sendFromTray(json) {
+  let paths = [];
+  try { paths = JSON.parse(json); } catch { /* ignore a garbled line */ }
+  const r = queueForPhone(Array.isArray(paths) ? paths.map(String) : []);
+  if (r.error) notify({ kind: 'file', title: 'No se envió al iPhone', subtitle: r.error }, { title: 'No se envió al iPhone', body: r.error });
 }
 
 // Final card ("done" for a transfer, "show" for links/text/pairing), with a Windows toast as fallback.
@@ -397,6 +424,7 @@ function handlePairDecide(body, res) {
       firstIp: p.ip,
     });
     saveConfig();
+    trayStatus();
     log('emparejado', p.device, 'desde', p.ip);
     notify(
       { kind: 'device', title: `${p.device} emparejado`, subtitle: 'Ya puede enviarte archivos a este PC' },
@@ -564,8 +592,15 @@ function outboxCard(b, extra) {
 }
 
 function outboxAdd(body, res) {
+  const r = queueForPhone(Array.isArray(body.paths) ? body.paths.map(String) : []);
+  if (r.error) return sendJSON(res, 400, { error: r.error });
+  sendJSON(res, 200, { ok: true, ...r });
+}
+
+// Queues local files for the iPhone (from "Enviar a", the Start menu entry or the tray menu).
+function queueForPhone(paths) {
   const items = [];
-  for (const p of Array.isArray(body.paths) ? body.paths.map(String) : []) {
+  for (const p of paths) {
     try {
       const st = fs.statSync(p);
       if (st.isFile()) items.push({ id: crypto.randomBytes(6).toString('hex'), path: p, name: path.basename(p), size: st.size, kind: kindOf(p) });
@@ -573,7 +608,7 @@ function outboxAdd(body, res) {
       // vanished or unreadable: skip it
     }
   }
-  if (!items.length) return sendJSON(res, 400, { error: 'Nada que enviar (solo archivos, no carpetas)' });
+  if (!items.length) return { error: 'Nada que enviar (solo archivos, no carpetas)' };
 
   // Explorer may call us once per selected file: files queued within 2 s go together.
   let b = [...outbox.values()].find((x) => !x.started && Date.now() - x.created < 2000);
@@ -588,7 +623,7 @@ function outboxAdd(body, res) {
     if (it.kind === 'file') continue;
     previewOf(it.path).then((thumb) => sendToNotifier({ op: 'file', id: b.id, kind: it.kind, path: it.path, thumb }));
   }
-  sendJSON(res, 200, { ok: true, batch: b.id, count: b.items.length });
+  return { batch: b.id, count: b.items.length };
 }
 
 function handleOutboxList(res) {
@@ -700,6 +735,14 @@ const server = http.createServer((req, res) => {
     if (!who) {
       log('rechazado', remote, req.method, url.pathname);
       return sendJSON(res, 401, { error: 'Este iPhone no está emparejado con el PC' });
+    }
+    if (req.method === 'GET' && url.pathname === '/pair/pending') {
+      // Local only: lets the owner approve a phone remotely (e.g. over RDP or from a script).
+      if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });
+      const list = [...pairs.entries()]
+        .filter(([, p]) => p.status === 'pending' && !pairExpired(p))
+        .map(([id, p]) => ({ id, code: p.code, device: p.device, ip: p.ip, ageSeconds: Math.round((Date.now() - p.created) / 1000) }));
+      return sendJSON(res, 200, { pending: list });
     }
     if (req.method === 'POST' && url.pathname === '/pair/decide') {
       if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });

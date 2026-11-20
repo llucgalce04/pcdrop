@@ -11,12 +11,18 @@
 //   {"op":"done"|"show","id","fb","kind","title","subtitle","source","path","folder","url",
 //    "opener","images","count"}
 //   {"op":"fail","id","title","subtitle"}
+//   {"op":"status","name","version","folder","devices","tailscale"}   for the tray icon's menu
 // When a full-screen app/game is in front it answers "SKIP <fb>" on stdout instead of drawing,
 // and the server falls back to a normal Windows notification.
+// The tray icon (next to the clock) lives here too: it shows PC Drop is running, and its
+// "Enviar al iPhone…" answers "SEND [paths]" on stdout.
 //
 // Built with the C# 5 compiler that ships with Windows (build-notifier.ps1). No SDK needed.
 //   notifier.exe [--theme dark|light|auto]
+//   notifier.exe --send [files]           Start menu entry: pick files (if none given) and queue
+//                                         them for the iPhone through the running server
 //   notifier.exe --preview out.png        renders sample cards to a PNG
+//   notifier.exe --tray-preview out.png   renders the tray menu to a PNG
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -36,13 +42,17 @@ using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Drawing = System.Drawing;
+using WinForms = System.Windows.Forms;
 
 namespace PCDrop
 {
     public class Msg
     {
         public string Op = "show", Id = "", Fb, Kind = "file", Title = "", Subtitle = "", Source, Path, Folder, Url, Name, Opener, Thumb;
+        public string Version, Tailscale;
         public List<string> Images = new List<string>();
+        public List<string> Devices = new List<string>();
         public int Count = 1, Index;
         public double Fraction;
 
@@ -65,17 +75,14 @@ namespace PCDrop
             m.Name = Str(d, "name");
             m.Opener = Str(d, "opener");
             m.Thumb = Str(d, "thumb");
+            m.Version = Str(d, "version");
+            m.Tailscale = Str(d, "tailscale");
             object v;
             if (d.TryGetValue("count", out v) && v != null) m.Count = Math.Max(1, Convert.ToInt32(v));
             if (d.TryGetValue("index", out v) && v != null) m.Index = Convert.ToInt32(v);
             if (d.TryGetValue("fraction", out v) && v != null) m.Fraction = Convert.ToDouble(v);
-            if (d.TryGetValue("images", out v) && v is IEnumerable && !(v is string))
-            {
-                foreach (object o in (IEnumerable)v)
-                {
-                    if (o != null) m.Images.Add(o.ToString());
-                }
-            }
+            AddAll(d, "images", m.Images);
+            AddAll(d, "devices", m.Devices);
             return m;
         }
 
@@ -83,6 +90,16 @@ namespace PCDrop
         {
             object v;
             return d.TryGetValue(key, out v) && v != null ? v.ToString() : null;
+        }
+
+        static void AddAll(Dictionary<string, object> d, string key, List<string> into)
+        {
+            object v;
+            if (!d.TryGetValue(key, out v) || !(v is IEnumerable) || v is string) return;
+            foreach (object o in (IEnumerable)v)
+            {
+                if (o != null) into.Add(o.ToString());
+            }
         }
 
         // Kinds that show a picture area (photos and video frames).
@@ -199,6 +216,374 @@ namespace PCDrop
         {
             IntPtr hwnd = new WindowInteropHelper(w).Handle;
             SetWindowLong(hwnd, GWL_EXSTYLE, GetWindowLong(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        // Windows 11 look for the tray menu: rounded corners and a thin border (ignored on Windows 10).
+        public static void RoundPopup(IntPtr hwnd, Drawing.Color border)
+        {
+            int round = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(hwnd, 33, ref round, 4); // DWMWA_WINDOW_CORNER_PREFERENCE
+            int colorref = border.R | (border.G << 8) | (border.B << 16);
+            DwmSetWindowAttribute(hwnd, 34, ref colorref, 4); // DWMWA_BORDER_COLOR
+        }
+    }
+
+    // ---------- Tray icon ----------
+    // Shows that PC Drop is running and gives it a visible entry point next to the clock.
+    // Click (left or right) opens the menu.
+    public class Tray : IDisposable
+    {
+        readonly WinForms.NotifyIcon icon;
+        readonly WinForms.ContextMenuStrip menu = new WinForms.ContextMenuStrip();
+        readonly WinForms.ToolStripLabel header = new WinForms.ToolStripLabel("PC Drop");
+        readonly WinForms.ToolStripLabel state = new WinForms.ToolStripLabel("Iniciando…");
+        readonly WinForms.ToolStripMenuItem send = new WinForms.ToolStripMenuItem("Enviar al iPhone…");
+        readonly WinForms.ToolStripMenuItem open = new WinForms.ToolStripMenuItem("Abrir carpeta de recibidos");
+        readonly WinForms.ToolStripMenuItem copy = new WinForms.ToolStripMenuItem("Tailscale no conectado");
+        readonly TextWriter output;
+        string folder, tailscale;
+
+        public Tray(TextWriter output, bool visible)
+        {
+            this.output = output;
+            menu.Renderer = new DarkMenu();
+            menu.ShowImageMargin = false;
+            menu.Font = new Drawing.Font("Segoe UI", 9.75f);
+            menu.Padding = new WinForms.Padding(0, 6, 0, 6);
+            menu.HandleCreated += (s, e) => Native.RoundPopup(menu.Handle, DarkMenu.Line);
+
+            header.Font = new Drawing.Font("Segoe UI Semibold", 10.5f);
+            header.Margin = new WinForms.Padding(10, 2, 24, 0);
+            state.Tag = DarkMenu.DimTag;
+            state.Margin = new WinForms.Padding(10, 0, 24, 6);
+            send.Font = new Drawing.Font("Segoe UI Semibold", 9.75f);
+            foreach (var item in new[] { send, open, copy }) item.Padding = new WinForms.Padding(2, 5, 2, 5);
+            copy.Tag = DarkMenu.DimTag;
+            copy.Enabled = false;
+
+            send.Click += (s, e) => PickAndSend();
+            open.Click += (s, e) => OpenFolder();
+            copy.Click += (s, e) => CopyAddress();
+
+            menu.Items.AddRange(new WinForms.ToolStripItem[] {
+                header, state, new WinForms.ToolStripSeparator(), send, open, new WinForms.ToolStripSeparator(), copy,
+            });
+
+            if (!visible) return;
+            icon = new WinForms.NotifyIcon();
+            icon.Icon = MakeIcon();
+            icon.Text = "PC Drop";
+            icon.ContextMenuStrip = menu;
+            icon.MouseUp += (s, e) =>
+            {
+                if (e.Button != WinForms.MouseButtons.Left) return;
+                // Same as a right click: NotifyIcon's own ShowContextMenu also brings the menu to front.
+                var show = typeof(WinForms.NotifyIcon).GetMethod("ShowContextMenu",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (show != null) show.Invoke(icon, null);
+            };
+            icon.Visible = true;
+        }
+
+        public void Update(Msg m)
+        {
+            folder = m.Folder;
+            tailscale = m.Tailscale;
+            string name = string.IsNullOrEmpty(m.Name) ? "PC Drop" : m.Name;
+            header.Text = name;
+
+            var names = new List<string>();
+            foreach (string d in m.Devices)
+            {
+                if (!names.Contains(d)) names.Add(d);
+            }
+            state.Text = names.Count == 0
+                ? "Activo · ningún iPhone emparejado"
+                : "Activo · " + string.Join(", ", names) + (names.Count == 1 ? " emparejado" : " emparejados");
+
+            bool ts = !string.IsNullOrEmpty(tailscale);
+            copy.Text = ts ? "Copiar IP de Tailscale (" + tailscale + ")" : "Tailscale no conectado";
+            copy.Enabled = ts;
+            copy.Tag = ts ? null : DarkMenu.DimTag;
+
+            if (icon != null)
+            {
+                string tip = "PC Drop · " + name;
+                icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            }
+        }
+
+        void PickAndSend()
+        {
+            string[] files = Picker.Choose();
+            if (files == null || files.Length == 0) return;
+            output.WriteLine("SEND " + new JavaScriptSerializer().Serialize(files));
+        }
+
+        void OpenFolder()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(folder)) Process.Start("explorer.exe", "\"" + folder + "\"");
+            }
+            catch { }
+        }
+
+        void CopyAddress()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(tailscale)) Clipboard.SetText(tailscale);
+            }
+            catch { }
+        }
+
+        static Drawing.Icon MakeIcon()
+        {
+            try
+            {
+                string png = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.png");
+                Drawing.Size size = WinForms.SystemInformation.SmallIconSize;
+                using (var src = new Drawing.Bitmap(png))
+                using (var bmp = new Drawing.Bitmap(size.Width, size.Height))
+                {
+                    using (var g = Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.InterpolationMode = Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                        g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.HighQuality;
+                        g.DrawImage(src, 0, 0, size.Width, size.Height);
+                    }
+                    return Drawing.Icon.FromHandle(bmp.GetHicon());
+                }
+            }
+            catch
+            {
+                return Drawing.SystemIcons.Application;
+            }
+        }
+
+        // For checking the design: the menu with sample data, drawn to a PNG.
+        public static int Preview(string outPath)
+        {
+            var tray = new Tray(null, false);
+            var m = new Msg();
+            m.Name = "PC de Lluc";
+            m.Folder = @"C:\Users\Public\Downloads";
+            m.Tailscale = "100.64.0.1";
+            m.Devices.Add("iPhone");
+            tray.Update(m);
+            tray.menu.Items[3].Select();
+            Drawing.Size size = tray.menu.GetPreferredSize(Drawing.Size.Empty);
+            tray.menu.Size = size;
+            using (var bmp = new Drawing.Bitmap(size.Width, size.Height))
+            {
+                tray.menu.DrawToBitmap(bmp, new Drawing.Rectangle(Drawing.Point.Empty, size));
+                bmp.Save(outPath, Drawing.Imaging.ImageFormat.Png);
+            }
+            return 0;
+        }
+
+        public void Dispose()
+        {
+            if (icon != null)
+            {
+                icon.Visible = false;
+                icon.Dispose();
+            }
+            menu.Dispose();
+        }
+    }
+
+    // Dark menu that matches the cards: flat, rounded highlight, soft separators.
+    class DarkMenu : WinForms.ToolStripProfessionalRenderer
+    {
+        public const string DimTag = "dim";
+        public static readonly Drawing.Color Back = Drawing.Color.FromArgb(0x26, 0x26, 0x29);
+        public static readonly Drawing.Color Hover = Drawing.Color.FromArgb(0x38, 0x38, 0x3D);
+        public static readonly Drawing.Color Line = Drawing.Color.FromArgb(0x42, 0x42, 0x47);
+        static readonly Drawing.Color Text = Drawing.Color.FromArgb(0xF5, 0xF5, 0xF7);
+        static readonly Drawing.Color Dim = Drawing.Color.FromArgb(0x9A, 0x9A, 0xA2);
+
+        public DarkMenu() : base(new Colors())
+        {
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(WinForms.ToolStripRenderEventArgs e)
+        {
+            using (var b = new Drawing.SolidBrush(Back)) e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(WinForms.ToolStripRenderEventArgs e)
+        {
+            // DWM draws the (rounded) border on Windows 11.
+        }
+
+        protected override void OnRenderMenuItemBackground(WinForms.ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            var r = new Drawing.Rectangle(4, 0, e.Item.Width - 8, e.Item.Height);
+            e.Graphics.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var path = Rounded(r, 5))
+            using (var b = new Drawing.SolidBrush(Hover))
+                e.Graphics.FillPath(b, path);
+        }
+
+        protected override void OnRenderItemText(WinForms.ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = (string)e.Item.Tag == DimTag || !e.Item.Enabled ? Dim : Text;
+            if (e.Item is WinForms.ToolStripMenuItem)
+            {
+                // A bit more room on the left than the default without an image margin.
+                var r = e.TextRectangle;
+                r.X = 14;
+                e.TextRectangle = r;
+            }
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(WinForms.ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (var pen = new Drawing.Pen(Line)) e.Graphics.DrawLine(pen, 12, y, e.Item.Width - 12, y);
+        }
+
+        static Drawing.Drawing2D.GraphicsPath Rounded(Drawing.Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            var path = new Drawing.Drawing2D.GraphicsPath();
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d - 1, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d - 1, r.Bottom - d - 1, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d - 1, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        class Colors : WinForms.ProfessionalColorTable
+        {
+            public override Drawing.Color ToolStripDropDownBackground { get { return Back; } }
+            public override Drawing.Color MenuBorder { get { return Line; } }
+            public override Drawing.Color SeparatorDark { get { return Line; } }
+            public override Drawing.Color SeparatorLight { get { return Line; } }
+            public override Drawing.Color ImageMarginGradientBegin { get { return Back; } }
+            public override Drawing.Color ImageMarginGradientMiddle { get { return Back; } }
+            public override Drawing.Color ImageMarginGradientEnd { get { return Back; } }
+        }
+    }
+
+    // File picker that opens in front even when started from the tray.
+    static class Picker
+    {
+        public static string[] Choose()
+        {
+            var dlg = new OpenFileDialog();
+            dlg.Title = "Enviar al iPhone";
+            dlg.Multiselect = true;
+            dlg.Filter = "Todos los archivos|*.*";
+            var owner = new Window();
+            owner.Title = "PC Drop";
+            owner.WindowStyle = WindowStyle.None;
+            owner.ResizeMode = ResizeMode.NoResize;
+            owner.Width = 1;
+            owner.Height = 1;
+            owner.Left = -32000;
+            owner.Top = -32000;
+            owner.ShowInTaskbar = true; // so the dialog can be found if it ends up behind something
+            try
+            {
+                owner.Show();
+                owner.Activate();
+                return dlg.ShowDialog(owner) == true ? dlg.FileNames : null;
+            }
+            finally
+            {
+                owner.Close();
+            }
+        }
+    }
+
+    // "PC Drop" in the Start menu: choose files and hand them to the running server.
+    static class SendMode
+    {
+        public static int Run(string[] files)
+        {
+            if (files.Length == 0) files = Picker.Choose();
+            if (files == null || files.Length == 0) return 0;
+
+            string error = Post(files);
+            if (error == Unreachable)
+            {
+                // Not running (e.g. it crashed): start the logon task and try once more.
+                try
+                {
+                    var psi = new ProcessStartInfo("schtasks.exe", "/run /tn \"PC Drop\"");
+                    psi.CreateNoWindow = true;
+                    psi.UseShellExecute = false;
+                    using (var p = Process.Start(psi)) p.WaitForExit(10000);
+                    Thread.Sleep(3000);
+                    error = Post(files);
+                }
+                catch { }
+            }
+            if (error == null) return 0;
+            if (error == Unreachable) error = "PC Drop no está en marcha. Cierra sesión y vuelve a entrar, o reinicia el PC.";
+            MessageBox.Show(error, "PC Drop", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return 1;
+        }
+
+        const string Unreachable = "unreachable";
+
+        static string Post(string[] files)
+        {
+            var json = new JavaScriptSerializer();
+            Dictionary<string, object> cfg;
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                cfg = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(System.IO.Path.Combine(dir, "config.json")));
+            }
+            catch
+            {
+                return "No encuentro config.json junto a notifier.exe. Vuelve a ejecutar install.ps1.";
+            }
+            object port, token;
+            if (!cfg.TryGetValue("port", out port) || port == null) port = 8765;
+            if (!cfg.TryGetValue("token", out token) || token == null) return "config.json no tiene token.";
+
+            var body = new Dictionary<string, object>();
+            body["paths"] = files;
+            using (var web = new System.Net.WebClient())
+            {
+                web.Encoding = Encoding.UTF8;
+                web.Headers[System.Net.HttpRequestHeader.Authorization] = "Bearer " + token;
+                web.Headers[System.Net.HttpRequestHeader.ContentType] = "application/json";
+                try
+                {
+                    web.UploadString("http://127.0.0.1:" + Convert.ToInt32(port) + "/outbox/add", json.Serialize(body));
+                    return null;
+                }
+                catch (System.Net.WebException e)
+                {
+                    var res = e.Response as System.Net.HttpWebResponse;
+                    if (res == null) return Unreachable;
+                    try
+                    {
+                        using (var reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                        {
+                            var answer = json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                            object message;
+                            if (answer.TryGetValue("error", out message) && message != null) return message.ToString();
+                        }
+                    }
+                    catch { }
+                    return "El PC respondió con un error (" + (int)res.StatusCode + ").";
+                }
+            }
         }
     }
 
@@ -1030,12 +1415,21 @@ namespace PCDrop
                 if (args[i] == "--theme") Palette.Theme = args[i + 1].ToLowerInvariant();
             }
             if (args.Length >= 2 && args[0] == "--preview") return Preview.Render(args[1]);
+            if (args.Length >= 2 && args[0] == "--tray-preview") return Tray.Preview(args[1]);
+            if (args.Length >= 1 && args[0] == "--send")
+            {
+                var files = new string[args.Length - 1];
+                Array.Copy(args, 1, files, 0, files.Length);
+                return SendMode.Run(files);
+            }
 
             var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             output.AutoFlush = true;
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             var overlay = new Overlay(output);
+            var tray = new Tray(output, true);
+            app.Exit += (s, e) => tray.Dispose(); // no ghost icon left next to the clock
 
             var reader = new Thread(() =>
             {
@@ -1048,7 +1442,11 @@ namespace PCDrop
                     catch { continue; }
                     app.Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        try { overlay.Handle(m); }
+                        try
+                        {
+                            if (m.Op == "status") tray.Update(m);
+                            else overlay.Handle(m);
+                        }
                         catch { }
                     }));
                 }
