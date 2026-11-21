@@ -11,7 +11,6 @@ struct ContentView: View {
             VStack(spacing: 22) {
                 device
                 inbox
-                alerts
                 howTo
             }
             .padding(20)
@@ -160,62 +159,6 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Notifications
-
-    @ViewBuilder private var alerts: some View {
-        if model.status == .ready {
-            Panel {
-                VStack(alignment: .leading, spacing: 12) {
-                    if model.notifyOn {
-                        Label("Avisos activados", systemImage: "bell.badge.fill")
-                            .font(.headline)
-                            .foregroundColor(.green)
-                        Text("Cuando el PC te envíe algo te llegará un aviso, aunque la app esté cerrada. Tócalo y se abre PC Drop para recibirlo.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button(role: .destructive, action: model.disableNotifications) {
-                            Text("Desactivar avisos")
-                                .font(.subheadline)
-                        }
-                        .disabled(model.notifyBusy)
-                    } else {
-                        Label("Avisos cuando el PC te envíe algo", systemImage: "bell")
-                            .font(.headline)
-                        Text("iOS solo deja que esta app avise a través de otra app gratuita: Bark.")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        StepRow(number: 1, text: "Instala Bark, ábrela y permite sus notificaciones.")
-                        StepRow(number: 2, text: "En Bark, copia tu dirección: la que empieza por https://api.day.app/")
-                        StepRow(number: 3, text: "Vuelve aquí y toca Pegar. Te llegará un aviso de prueba.")
-                        HStack(spacing: 10) {
-                            Button(action: model.openBark) {
-                                Label(model.barkInstalled ? "Abrir Bark" : "Instalar Bark",
-                                      systemImage: model.barkInstalled ? "arrow.up.forward.app" : "arrow.down.app")
-                            }
-                            .buttonStyle(.bordered)
-                            Button(action: model.pasteBarkAddress) {
-                                Label("Pegar", systemImage: "doc.on.clipboard")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(model.notifyBusy)
-                            if model.notifyBusy {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    if let message = model.notifyMessage {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundColor(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-    }
-
     private func savedText(photos: Int, files: Int) -> String {
         var parts: [String] = []
         if photos > 0 { parts.append(photos == 1 ? "1 guardado en Fotos" : "\(photos) guardados en Fotos") }
@@ -237,7 +180,7 @@ struct ContentView: View {
                     .font(.headline)
                 StepRow(number: 1, text: "En el PC: icono de PC Drop junto al reloj › Enviar al iPhone…, o clic derecho en un archivo › Enviar a › iPhone (PC Drop).")
                 StepRow(number: 2, text: "¿Algo copiado en el PC? Pulsa Ctrl+Alt+C: el texto y los enlaces llegan al portapapeles del iPhone y las imágenes a Fotos.")
-                StepRow(number: 3, text: "Abre esta app (o toca el aviso): se recibe solo. Fotos y vídeos van a Fotos; el resto a Archivos › En mi iPhone › PC Drop.")
+                StepRow(number: 3, text: "Abre esta app: se recibe solo. Fotos y vídeos van a Fotos; el resto a Archivos › En mi iPhone › PC Drop.")
                 Text("La primera vez, tanto aquí como en Compartir, el PC te pedirá permitir el emparejamiento con un código.")
                     .font(.footnote)
                     .foregroundColor(.secondary)

@@ -20,7 +20,7 @@ const SAVE_DIR = path.resolve(cfg.saveDir || path.join(os.homedir(), 'Downloads'
 const NAME = cfg.name || os.hostname();
 const ADMIN_TOKEN = String(cfg.token || ''); // local only: used by open.js to approve pairings
 const LOG_FILE = path.join(ROOT, 'pcdrop.log');
-const VERSION = '1.3.0';
+const VERSION = '1.2.0';
 const BATCH_TIMEOUT_MS = 60_000;
 const PAIR_TTL_MS = 120_000;
 const MAX_PENDING_PAIRS = 3;
@@ -676,7 +676,6 @@ function enqueue(items) {
   }
   b.items.push(...items);
   log('para el iPhone:', items.map((i) => (i.text != null ? `${i.kind === 'link' ? 'enlace' : 'texto'} (${i.text.length} caracteres)` : i.name)).join(', '));
-  if (!b.pushTimer) b.pushTimer = setTimeout(() => pushForBatch(b), PUSH_DELAY_MS); // once the batch is complete
   outboxCard(b);
   for (const it of items) {
     if (!it.path || it.kind === 'file') continue;
@@ -686,7 +685,6 @@ function enqueue(items) {
 }
 
 function handleOutboxList(res) {
-  lastOutboxPoll = Date.now();
   const b = [...outbox.values()].sort((x, y) => x.created - y.created)[0];
   if (!b) return sendJSON(res, 200, { batch: null, items: [] });
   sendJSON(res, 200, {
@@ -777,86 +775,6 @@ function handleOutboxAck(body, res) {
   sendJSON(res, 200, { ok: true });
 }
 
-// ---------- Phone notifications (through Bark) ----------
-// iOS only lets an app receive pushes with its developer's Apple keys, which a re-signed app
-// doesn't have. Bark (free, open source, App Store) is the messenger: the app hands us the
-// phone's Bark address, and tapping the notification opens pcdrop://, i.e. PC Drop itself.
-// The text goes through Bark's server, so it never names the PC, its owner or the files.
-
-const PUSH_DELAY_MS = 2500;
-const PUSH_OPEN_URL = 'pcdrop://recibir';
-let lastOutboxPoll = 0; // the app polls every 2 s while it is open: then no push is needed
-
-function parseBark(raw) {
-  let u;
-  try { u = new URL(String(raw || '').trim()); } catch { return null; }
-  if (u.protocol !== 'https:') return null;
-  const key = u.pathname.split('/').filter(Boolean)[0];
-  if (!key || !/^[A-Za-z0-9]{8,64}$/.test(key)) return null;
-  return { server: u.origin, key };
-}
-
-async function barkPush(bark, title, body) {
-  try {
-    const res = await fetch(`${bark.server}/push`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({
-        device_key: bark.key, title, body, url: PUSH_OPEN_URL, group: 'PC Drop',
-        icon: cfg.pushIcon || undefined, isArchive: '0',
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const answer = await res.json().catch(() => ({}));
-    if (res.ok && answer.code === 200) return null;
-    return answer.message || `HTTP ${res.status}`;
-  } catch (e) {
-    return e.message;
-  }
-}
-
-function describeBatch(b) {
-  const n = b.items.length;
-  const k = outboxKind(b);
-  if (k === 'text') return 'un texto';
-  if (k === 'link') return 'un enlace';
-  if (k === 'photo' || k === 'photos') return n === 1 ? '1 foto' : `${n} fotos`;
-  if (k === 'video' || k === 'videos') return n === 1 ? '1 vídeo' : `${n} vídeos`;
-  return n === 1 ? '1 archivo' : `${n} archivos`;
-}
-
-function pushForBatch(b) {
-  if (!outbox.has(b.id) || b.started) return;
-  if (Date.now() - lastOutboxPoll < 6000) return; // the app is open and will pick it up itself
-  const targets = new Map();
-  for (const d of cfg.devices) if (d.bark && d.bark.key) targets.set(d.bark.key, d.bark);
-  if (!targets.size) return;
-  const body = `Tu PC quiere enviarte ${describeBatch(b)}. Toca para recibir.`;
-  for (const bark of targets.values()) {
-    barkPush(bark, 'PC Drop', body).then((err) => log(err ? `aviso al iPhone falló: ${err}` : 'aviso enviado al iPhone'));
-  }
-}
-
-async function handleNotifyRegister(body, res, who) {
-  if (who.admin) return sendJSON(res, 403, { error: 'Solo desde el iPhone' });
-  const bark = parseBark(body.url);
-  if (!bark) return sendJSON(res, 400, { error: 'Eso no parece una dirección de Bark. Copia la que empieza por https://api.day.app/' });
-  const err = await barkPush(bark, 'Avisos activados', 'PC Drop te avisará así cuando el PC te envíe algo.');
-  if (err) return sendJSON(res, 502, { error: `Bark no aceptó la dirección (${err})` });
-  who.bark = { ...bark, added: new Date().toISOString() };
-  saveConfig();
-  log('avisos activados para', who.name, 'vía', bark.server);
-  sendJSON(res, 200, { ok: true });
-}
-
-function handleNotifyOff(res, who) {
-  if (who.admin) return sendJSON(res, 403, { error: 'Solo desde el iPhone' });
-  delete who.bark;
-  saveConfig();
-  log('avisos desactivados para', who.name);
-  sendJSON(res, 200, { ok: true });
-}
-
 // Nobody opened the app in time: drop the batch and say so. Batches that started but never
 // finished (the app was closed mid-way) go quietly after a few hours.
 setInterval(() => {
@@ -890,7 +808,6 @@ const server = http.createServer((req, res) => {
       }
       const info = { app: 'pcdrop', id: cfg.id, name: NAME, version: VERSION, paired: Boolean(who) };
       if (who) info.hosts = addresses();
-      if (who && !who.admin) info.notify = Boolean(who.bark);
       return sendJSON(res, 200, info);
     }
     if (req.method === 'POST' && url.pathname === '/pair/request') {
@@ -918,8 +835,6 @@ const server = http.createServer((req, res) => {
       if (!who.admin) return sendJSON(res, 403, { error: 'Solo desde el propio PC' });
       return readJSON(req, res, (body) => outboxAdd(body, res));
     }
-    if (req.method === 'POST' && url.pathname === '/notify/register') return readJSON(req, res, (body) => handleNotifyRegister(body, res, who));
-    if (req.method === 'POST' && url.pathname === '/notify/off') return handleNotifyOff(res, who);
     if (req.method === 'GET' && url.pathname === '/outbox') return handleOutboxList(res);
     if (req.method === 'GET' && url.pathname === '/outbox/file') return handleOutboxFile(url, res);
     if (req.method === 'POST' && url.pathname === '/outbox/ack') return readJSON(req, res, (body) => handleOutboxAck(body, res));
@@ -943,7 +858,6 @@ server.on('error', (e) => {
 });
 
 process.on('uncaughtException', (e) => log('excepción', e.stack || e.message));
-process.on('unhandledRejection', (e) => log('promesa rechazada', (e && e.stack) || e));
 
 // Leftovers from transfers cut off by a crash or reboot.
 for (const f of fs.readdirSync(SAVE_DIR)) {
