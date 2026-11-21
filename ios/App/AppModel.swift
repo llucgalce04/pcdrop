@@ -22,6 +22,10 @@ final class AppModel: ObservableObject {
     @Published var status: Status = .searching
     @Published var pc: FoundPC?
     @Published var inbox: Inbox = .idle
+    /// Notifications through Bark ("tu PC quiere enviarte…"), as the PC reports them.
+    @Published var notifyOn = false
+    @Published var notifyBusy = false
+    @Published var notifyMessage: String?
 
     private var poller: Task<Void, Never>?
     private var receiving = false
@@ -52,6 +56,7 @@ final class AppModel: ObservableObject {
                 pc = found
                 if let found {
                     status = found.paired ? .ready : .unpaired
+                    notifyOn = found.notify
                 } else {
                     status = .notFound
                 }
@@ -144,6 +149,60 @@ final class AppModel: ObservableObject {
         if case .failed = inbox { return }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         withAnimation(.spring()) { inbox = .saved(photos: photos, files: files, copied: copiedText) }
+    }
+
+    // MARK: - Notifications (Bark)
+
+    static let barkAppStore = URL(string: "https://apps.apple.com/app/id1403753865")!
+    private static let barkScheme = URL(string: "bark://")!
+
+    var barkInstalled: Bool {
+        UIApplication.shared.canOpenURL(Self.barkScheme)
+    }
+
+    func openBark() {
+        UIApplication.shared.open(barkInstalled ? Self.barkScheme : Self.barkAppStore)
+    }
+
+    /// "Pegar": takes the Bark address the user copied in Bark and hands it to the PC.
+    func pasteBarkAddress() {
+        guard let pc, pc.paired else { return }
+        var text = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            notifyMessage = "No hay nada copiado. En Bark, copia tu dirección (empieza por https://api.day.app/) y vuelve a tocar Pegar."
+            return
+        }
+        // Just the key copied: assume Bark's own server.
+        if !text.contains("://"), text.range(of: "^[A-Za-z0-9]{8,64}$", options: .regularExpression) != nil {
+            text = "https://api.day.app/" + text
+        }
+        notifyBusy = true
+        notifyMessage = nil
+        Task {
+            do {
+                try await PCClient.shared.enableNotifications(barkURL: text, at: pc)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                withAnimation(.spring()) { notifyOn = true }
+            } catch {
+                notifyMessage = error.localizedDescription
+            }
+            notifyBusy = false
+        }
+    }
+
+    func disableNotifications() {
+        guard let pc, pc.paired else { return }
+        notifyBusy = true
+        Task {
+            do {
+                try await PCClient.shared.disableNotifications(at: pc)
+                withAnimation(.spring()) { notifyOn = false }
+                notifyMessage = nil
+            } catch {
+                notifyMessage = error.localizedDescription
+            }
+            notifyBusy = false
+        }
     }
 
     /// The copied text, if it is a web address.

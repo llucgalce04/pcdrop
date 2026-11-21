@@ -89,7 +89,7 @@ final class PCClient {
             let info = try JSONDecoder().decode(HelloInfo.self, from: data)
             guard info.app == "pcdrop", let id = info.id else { return nil }
             return FoundPC(id: id, name: info.name, host: host, hosts: info.hosts ?? [],
-                           token: info.paired == true ? token : nil)
+                           token: info.paired == true ? token : nil, notify: info.notify ?? false)
         } catch {
             return nil
         }
@@ -198,6 +198,17 @@ final class PCClient {
             "batch": batch, "photos": photos, "files": files, "copied": copied,
         ] as [String: Any])
         _ = try? await transferSession.data(for: request)
+    }
+
+    // MARK: - Notifications (through Bark)
+
+    /// Gives the PC this iPhone's Bark address; the PC sends a test notification before saying yes.
+    func enableNotifications(barkURL: String, at pc: FoundPC) async throws {
+        try await postJSON(["url": barkURL], path: "notify/register", to: pc)
+    }
+
+    func disableNotifications(at pc: FoundPC) async throws {
+        try await postJSON([:], path: "notify/off", to: pc)
     }
 
     // MARK: - Sending

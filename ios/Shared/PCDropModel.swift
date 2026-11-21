@@ -12,6 +12,8 @@ struct HelloInfo: Decodable {
     let version: String?
     let paired: Bool?
     let hosts: [String]?
+    /// Whether this iPhone gets notifications from this PC (only told to paired phones).
+    let notify: Bool?
 }
 
 struct FoundPC: Equatable {
@@ -21,6 +23,8 @@ struct FoundPC: Equatable {
     let hosts: [String]
     /// Set only when the PC accepted our token.
     let token: String?
+    /// The PC notifies this iPhone (through Bark) when it queues something for it.
+    var notify = false
 
     var paired: Bool { token != nil }
     var baseURL: URL { URL(string: "http://\(host):\(PCDropConfig.port)")! }
